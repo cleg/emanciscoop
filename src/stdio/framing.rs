@@ -1,6 +1,6 @@
 use std::mem;
 
-use crate::capture::{Direction, Input, Observer};
+use crate::capture::{Direction, Input, Observer, append_bounded};
 
 pub(super) struct Framer {
     observer: Observer,
@@ -25,12 +25,18 @@ impl Framer {
         for part in bytes.split_inclusive(|&byte| byte == b'\n') {
             let content = part.strip_suffix(b"\n");
             let fragment = content.unwrap_or(part);
-            if self.partial.len() + fragment.len() > self.max_frame_bytes {
-                self.oversized = true;
-                self.partial.clear();
-            }
             if !self.oversized {
-                self.partial.extend_from_slice(fragment);
+                let trailing_cr = fragment.last().or_else(|| self.partial.last()) == Some(&b'\r');
+                let inspection_limit = self.max_frame_bytes + usize::from(trailing_cr);
+                if self.partial.len() + fragment.len() > inspection_limit {
+                    self.oversized = true;
+                    self.partial = Vec::new();
+                } else {
+                    append_bounded(&mut self.partial, fragment, self.max_frame_bytes + 1);
+                    if content.is_some() && trailing_cr {
+                        self.partial.pop();
+                    }
+                }
             }
             if content.is_some() {
                 let input = if self.oversized {
@@ -45,7 +51,7 @@ impl Framer {
     }
 
     pub(super) fn finish(self) {
-        if self.oversized {
+        if self.oversized || self.partial.len() > self.max_frame_bytes {
             self.observer.send(Input::Oversized(self.direction));
         } else if !self.partial.is_empty() {
             self.observer.send(Input::Incomplete(self.direction));

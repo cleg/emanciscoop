@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{Direction, EndReason, Input, Observation};
+use super::{Direction, EndReason, Input, Observation, append_bounded};
 
 const MAX_RECORD_BYTES: usize = super::MAX_FRAME_BYTES + 16 * 1024;
 const REDACTED: &str = "[REDACTED]";
@@ -69,15 +69,14 @@ impl Encoder {
                     record.event = invalid();
                     return record.line();
                 };
-                if self.include_payloads
-                    && body.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
-                {
-                    redact(&mut body);
-                }
-                let Some(mut message) = Message::parse(direction, &body) else {
+                let Some(message_type) = MessageType::classify(&body) else {
                     record.event = invalid();
                     return record.line();
                 };
+                if self.include_payloads {
+                    redact(&mut body);
+                }
+                let mut message = Message::new(direction, message_type, &body);
                 if self.include_payloads {
                     message.payload = Some(&body);
                     message.payload_status = PayloadStatus::Included;
@@ -118,10 +117,10 @@ struct Record<'a> {
 
 impl Record<'_> {
     fn line(&self) -> Option<Vec<u8>> {
-        let mut line = LimitedLine(Vec::new());
+        let mut line = LimitedLine(Vec::with_capacity(256));
         serde_json::to_writer(&mut line, self).ok()?;
         let LimitedLine(mut bytes) = line;
-        bytes.push(b'\n');
+        append_bounded(&mut bytes, b"\n", MAX_RECORD_BYTES + 1);
         Some(bytes)
     }
 }
@@ -133,7 +132,7 @@ impl Write for LimitedLine {
         if bytes.len() > MAX_RECORD_BYTES - self.0.len() {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
-        self.0.extend_from_slice(bytes);
+        append_bounded(&mut self.0, bytes, MAX_RECORD_BYTES + 1);
         Ok(bytes.len())
     }
 
@@ -207,8 +206,8 @@ struct Message<'a> {
     payload: Option<&'a Value>,
 }
 
-impl<'a> Message<'a> {
-    fn parse(direction: Direction, body: &'a Value) -> Option<Self> {
+impl MessageType {
+    fn classify(body: &Value) -> Option<Self> {
         let object = body.as_object()?;
         if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
             return None;
@@ -230,21 +229,28 @@ impl<'a> Message<'a> {
         {
             return None;
         }
-        let message_type = match (method, rpc_id, result, error) {
-            (Some(Value::String(_)), Some(_), None, None) => MessageType::Request,
-            (Some(Value::String(_)), None, None, None) => MessageType::Notification,
-            (None, Some(_), Some(_), None) => MessageType::Response,
+        Some(match (method, rpc_id, result, error) {
+            (Some(Value::String(_)), Some(_), None, None) => Self::Request,
+            (Some(Value::String(_)), None, None, None) => Self::Notification,
+            (None, Some(_), Some(_), None) => Self::Response,
             (None, Some(_), None, Some(Value::Object(error)))
                 if error
                     .get("code")
                     .is_some_and(|code| code.is_i64() || code.is_u64())
                     && error.get("message").is_some_and(Value::is_string) =>
             {
-                MessageType::ErrorResponse
+                Self::ErrorResponse
             }
             _ => return None,
-        };
+        })
+    }
+}
 
+impl<'a> Message<'a> {
+    fn new(direction: Direction, message_type: MessageType, body: &'a Value) -> Self {
+        let rpc_id = body.get("id");
+        let method = body.get("method");
+        let result = body.get("result");
         let method = method.and_then(Value::as_str);
         let tool_name = if method == Some("tools/call") && rpc_id.is_some() {
             body.pointer("/params/name").and_then(Value::as_str)
@@ -255,7 +261,7 @@ impl<'a> Message<'a> {
             .and_then(|result| result.get("isError"))
             .and_then(Value::as_bool);
 
-        Some(Self {
+        Self {
             direction,
             message_type,
             rpc_id,
@@ -264,7 +270,7 @@ impl<'a> Message<'a> {
             result_is_error,
             payload_status: PayloadStatus::Omitted,
             payload: None,
-        })
+        }
     }
 }
 
@@ -289,35 +295,51 @@ fn redact(value: &mut Value) {
 }
 
 fn secret_field(key: &str) -> bool {
-    let normalized: String = key
-        .bytes()
-        .filter(u8::is_ascii_alphanumeric)
-        .map(|byte| byte.to_ascii_lowercase() as char)
-        .collect();
-    matches!(
-        normalized.as_str(),
-        "authorization"
-            | "proxyauthorization"
-            | "cookie"
-            | "setcookie"
-            | "xapikey"
-            | "apikey"
-            | "password"
-            | "secret"
-            | "clientsecret"
-            | "token"
-            | "apitoken"
-            | "authtoken"
-            | "accesstoken"
-            | "refreshtoken"
-            | "idtoken"
-            | "bearertoken"
-            | "sessiontoken"
-            | "privatekey"
-            | "passphrase"
-            | "clientpassword"
-            | "secretaccesskey"
-    )
+    let mut normalized = [0_u8; 24];
+    let mut bytes = key.bytes().rev().filter(u8::is_ascii_alphanumeric);
+    let mut len = 0;
+    for slot in &mut normalized {
+        let Some(byte) = bytes.next() else { break };
+        *slot = byte.to_ascii_lowercase();
+        len += 1;
+    }
+    let complete = bytes.next().is_none();
+    let normalized = &mut normalized[..len];
+    normalized.reverse();
+
+    // Generic token fields are matched exactly so pagination tokens remain visible.
+    if complete
+        && matches!(
+            &*normalized,
+            b"authorization"
+                | b"proxyauthorization"
+                | b"cookie"
+                | b"setcookie"
+                | b"token"
+                | b"idtoken"
+                | b"githubtoken"
+        )
+    {
+        return true;
+    }
+    const SECRET_SUFFIXES: &[&[u8]] = &[
+        b"apikey",
+        b"password",
+        b"secret",
+        b"secretkey",
+        b"secretaccesskey",
+        b"privatekey",
+        b"passphrase",
+        b"apitoken",
+        b"authtoken",
+        b"accesstoken",
+        b"refreshtoken",
+        b"bearertoken",
+        b"sessiontoken",
+    ];
+    SECRET_SUFFIXES
+        .iter()
+        .any(|suffix| normalized.ends_with(suffix))
 }
 
 #[cfg(test)]

@@ -30,7 +30,7 @@ emanciscoop stdio --server fixture --server-id 73fa314e-148b-4e5a-a158-3db8a003d
 | `--agent <label>` | Optional display label for the agent or profile launching Scoop. Nonblank UTF-8, up to 1024 bytes. |
 | `--endpoint emancipe` | Select the Emancipé receiver. v1 accepts this flag once. |
 | `--include-payloads` | Include redacted JSON-RPC bodies. Metadata capture is the default. |
-| `--max-frame-bytes <bytes>` | Set the maximum stdio frame size to inspect. The default is 262144 bytes (256 KiB). Choose a value from 1 to 8388608 bytes (8 MiB). The limit excludes the newline. |
+| `--max-frame-bytes <bytes>` | Set the maximum stdio frame size to inspect. The default is 262144 bytes (256 KiB). Choose a value from 1 to 8388608 bytes (8 MiB). The limit excludes the LF or CRLF terminator. |
 | `--diagnostics` | Enable capture queue, drop, and endpoint status reports on stderr. Available in debug builds only. |
 | `EMANCISCOOP_EMANCIPE_ADDR` | Numeric loopback IP and nonzero port of the receiver opened by Emancipé, for example `127.0.0.1:49152` or `[::1]:49152`. |
 | `EMANCISCOOP_EMANCIPE_TOKEN` | Token issued by Emancipé for the current listener. Nonblank UTF-8, up to 4096 bytes. |
@@ -78,8 +78,12 @@ requires updating the launch environment and restarting the wrapper.
 | Endpoints | Deliver the same versioned record type to enabled destinations. Emancipé is the first destination. It correlates calls and owns its SQLite history. |
 
 Stdio forwards bytes in both directions concurrently. Client EOF closes child
-stdin. Scoop drains child stdout, inherits child stderr, and propagates the
-child's exit code or terminating signal. Scoop's own diagnostics use stderr.
+stdin. Scoop drains child stdout and inherits child stderr. It propagates
+normal exit codes and re-raises `SIGINT`, `SIGTERM`, `SIGHUP`, and `SIGPIPE`.
+For other signals, including crash signals, it exits with `128 + signal`.
+After forwarding a shutdown signal, Scoop gives the child up to two seconds
+to exit. Both forwarding threads can be woken while waiting on a pipe.
+Scoop's own diagnostics use stderr.
 Oversized, malformed, and incomplete frames pass through byte for byte.
 
 The transport uses reusable I/O buffers. It records a frame before forwarding
@@ -87,13 +91,17 @@ its terminating LF so a response follows its request in the capture sequence.
 If a pipe write fails, the capture can therefore contain data that Scoop saw
 but the peer did not receive. The capture worker parses, redacts, and serializes
 records. A separate worker handles destination I/O and retries. Each queue is
-bounded independently by 32 items and 16 MiB of buffer capacity. Workers and
-framers also use temporary buffers in addition to the queues.
-Delivery is best effort. Sequence gaps indicate queue drops. In a debug build,
+bounded independently by 32 items and 16 MiB of buffer capacity. Both queues
+evict the oldest items to make room for newer events, and deliver what remains
+in FIFO order. Observation makes a bounded number of nonblocking attempts to
+acquire the queue, then skips the event if the queue remains busy. Workers and framers also use temporary
+buffers in addition to the queues.
+Delivery is best effort. Sequence gaps indicate capture losses. In a debug build,
 pass `--diagnostics` for queue occupancy in bytes, cumulative drop counters,
 and endpoint retry and connection state on stderr. Capture reports are emitted
 during traffic at most once every five seconds and once when capture ends.
-Scoop waits up to 300 ms for delivery at shutdown.
+Scoop interrupts endpoint retry waits at shutdown and gives an available
+receiver up to 300 ms to drain queued records.
 
 ## Stdio load test
 
@@ -143,23 +151,32 @@ behavior or reconnect timing. In this mode `--sample-interval` sets the sampling
 interval in seconds. To inspect Scoop itself, build with `cargo build --locked`
 and pass `--scoop target/debug/emanciscoop --diagnostics` to the harness.
 
-### First working version benchmark
+### Stdio benchmark baseline
 
-On 2026-12-09, the release build completed 5 million validated stdio round
-trips in each capture scenario on macOS. Both used 4 KiB payloads, up to 32
-requests in flight, a 100,000-response warmup, and 5,000 RSS samples.
+On 2026-12-09, three release-build runs on macOS arm64 each completed 5 million
+validated stdio round trips. Each used 4 KiB payloads, up to 32 requests in
+flight, a 100,000-response warmup, and one RSS sample per 1,000 responses.
 
-| Capture scenario | Elapsed | Scoop RSS after warmup | Peak and final RSS |
-| --- | ---: | ---: | ---: |
-| Receiver unreachable | 109.6 s | 3.25 MiB | 3.61 MiB |
-| Loopback mock Emancipé | 201.1 s | 3.03 MiB | 3.44 MiB |
+| Revision and capture scenario | Elapsed | RSS after warmup | Peak and final RSS | Capture sequence gaps |
+| --- | ---: | ---: | ---: | ---: |
+| `11bbb48`, receiver unreachable ([CSV](benchmarks/stdio-2026-12-09/initial-offline.csv)) | 109.6 s | 3.25 MiB | 3.61 MiB | No receiver |
+| `11bbb48`, loopback mock Emancipé ([CSV](benchmarks/stdio-2026-12-09/initial-online.csv)) | 201.1 s | 3.03 MiB | 3.44 MiB | 1,965 (0.01965%) |
+| Stdio hardening, loopback mock Emancipé ([CSV](benchmarks/stdio-2026-12-09/hardened-online.csv)) | 200.3 s | 3.25 MiB | 3.36 MiB | 3,320 (0.03320%) |
 
-RSS held at the final value throughout the last million round trips in each
-run. With the mock receiver, 9,998,035 of 10,000,000 message records arrived,
-with 1,965 sequence gaps. Both capture lifecycle records arrived, along with
-every MCP response. The runs cover high-volume forwarding and capture delivery.
-Time-dependent memory behavior and the real Emancipé SQLite receiver are
-outside this benchmark.
+The stdio hardening run was built from the source in the commit that adds
+these CSV files. The mock received both lifecycle records in each online run.
+During the last million round trips, RSS was 3.61 MiB offline, 3.44 MiB in the
+initial online run, and 3.34–3.36 MiB in the hardened run. The gap percentages
+use the 10 million request and response messages as the denominator. These
+runs cover high-volume forwarding and capture delivery. Time-dependent memory
+behavior and the real Emancipé SQLite receiver are outside this benchmark.
+
+```sh
+cargo build --locked --release
+python3 tools/stdio_load.py --capture online --requests 5000000 --warmup-requests 100000 --sample-every 1000 --max-rss-growth-mib 16
+```
+
+Use `--capture offline` to reproduce the unreachable-receiver scenario.
 
 ## Capture records v1
 
@@ -215,7 +232,9 @@ back to metadata. If oversized metadata still cannot fit, emit a
 `frame_too_large` event. Scoop replaces values of known secret-bearing fields,
 such as authorization headers, cookies, passwords, API keys, and tokens, with
 `[REDACTED]` anywhere in the captured JSON. Field matching ignores ASCII case
-and punctuation. Free-form payloads can contain sensitive data,
+and punctuation. Recognized credential suffixes also cover prefixed keys such
+as `openai_api_key` and `github_access_token`. Generic pagination fields such
+as `page_token` remain visible. Free-form payloads can contain sensitive data,
 which is why body capture is opt-in. Captures contain neither the endpoint
 handshake nor child environment variables.
 
@@ -237,8 +256,10 @@ Emancipé listens on loopback TCP. Scoop sends a JSON Line handshake
 `{"type":"ready","version":1}` before sending capture records. Emancipé closes
 the socket on an invalid token or unsupported version. Scoop uses 200 ms
 deadlines for connect, reading the handshake reply, and each write. After a
-failed connection or write, it retries the pending record with exponential
-backoff from 100 ms to 2 seconds. The endpoint only sends
-from its bounded in-memory queue. It has no durable replay or per-record
+failed connection or write, it discards the failed record and queued backlog,
+then retries the connection with exponential backoff from 100 ms to 2 seconds.
+The bounded FIFO keeps the most recent records collected since the last failed
+attempt and delivers them in order after reconnecting. The endpoint has no
+durable replay or per-record
 acknowledgments. The handshake token authorizes delivery to Emancipé and is
 independent of MCP server credentials.
