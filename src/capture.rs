@@ -2,8 +2,8 @@ mod record;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, TryLockError};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,7 +16,6 @@ pub const DEFAULT_FRAME_BYTES: usize = 256 * 1024;
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const QUEUE_BYTE_BUDGET: usize = 16 * 1024 * 1024;
 const QUEUE_CAPACITY: usize = 32;
-const OBSERVATION_LOCK_ATTEMPTS: usize = 32;
 const SHUTDOWN_BUDGET: Duration = Duration::from_millis(300);
 #[cfg(debug_assertions)]
 const DIAGNOSTIC_INTERVAL: Duration = Duration::from_secs(5);
@@ -96,6 +95,38 @@ impl<T> Recent<T> {
     }
 }
 
+struct ByteReservation {
+    used: Arc<AtomicUsize>,
+    size: usize,
+}
+
+impl ByteReservation {
+    fn reserve(used: &Arc<AtomicUsize>, size: usize) -> Option<Self> {
+        used.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current
+                .checked_add(size)
+                .filter(|&next| next <= QUEUE_BYTE_BUDGET)
+        })
+        .ok()?;
+        Some(Self {
+            used: Arc::clone(used),
+            size,
+        })
+    }
+}
+
+impl Drop for ByteReservation {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.size, Ordering::Relaxed);
+    }
+}
+
+struct QueuedInput {
+    timestamp_us: u64,
+    input: Input,
+    _reservation: Option<ByteReservation>,
+}
+
 struct Observation {
     sequence: u64,
     timestamp_us: u64,
@@ -104,30 +135,50 @@ struct Observation {
 
 #[cfg(test)]
 pub(crate) fn test_observer() -> (Observer, Receiver<Input>) {
-    let mut observer = Observer::new(false);
+    let (sender, observations) = mpsc::sync_channel::<QueuedInput>(QUEUE_CAPACITY);
     let (tx, rx) = mpsc::channel();
-    Arc::get_mut(&mut observer.0).unwrap().test_output = Some(tx);
+    thread::spawn(move || {
+        for queued in observations {
+            if tx.send(queued.input).is_err() {
+                break;
+            }
+        }
+    });
+    let observer = Observer {
+        sender,
+        metrics: Arc::new(IngressMetrics::new()),
+    };
     (observer, rx)
 }
 
 #[derive(Clone)]
-pub struct Observer(Arc<Shared>);
-
-struct Shared {
-    state: Mutex<Producer>,
-    available: Condvar,
-    contention_drops: AtomicUsize,
-    #[cfg(debug_assertions)]
-    dropped: Option<AtomicUsize>,
-    #[cfg(test)]
-    test_output: Option<mpsc::Sender<Input>>,
+pub struct Observer {
+    sender: SyncSender<QueuedInput>,
+    metrics: Arc<IngressMetrics>,
 }
 
-struct Producer {
-    pending: Recent<Observation>,
-    sequence: u64,
-    ending: Option<Observation>,
-    closed: bool,
+struct IngressMetrics {
+    queued_bytes: Arc<AtomicUsize>,
+    unreported_drops: AtomicUsize,
+    #[cfg(debug_assertions)]
+    total_drops: AtomicUsize,
+}
+
+impl IngressMetrics {
+    fn new() -> Self {
+        Self {
+            queued_bytes: Arc::new(AtomicUsize::new(0)),
+            unreported_drops: AtomicUsize::new(0),
+            #[cfg(debug_assertions)]
+            total_drops: AtomicUsize::new(0),
+        }
+    }
+
+    fn record_drop(&self) {
+        self.unreported_drops.fetch_add(1, Ordering::Relaxed);
+        #[cfg(debug_assertions)]
+        self.total_drops.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 fn observation_time() -> u64 {
@@ -137,96 +188,34 @@ fn observation_time() -> u64 {
         .as_micros() as u64
 }
 
-impl Producer {
-    fn observe(&mut self, input: Input, skipped: usize, timestamp_us: u64) -> Observation {
-        self.sequence += 1 + skipped as u64;
-        Observation {
-            sequence: self.sequence,
-            timestamp_us,
-            input,
-        }
-    }
-}
-
-impl Shared {
-    fn receive(&self) -> Option<Observation> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut state = self
-            .available
-            .wait_while(state, |state| {
-                state.pending.items.is_empty() && !state.closed
-            })
-            .unwrap_or_else(PoisonError::into_inner);
-        state.pending.pop().or_else(|| state.ending.take())
-    }
-}
-
 impl Observer {
-    fn new(_diagnostics: bool) -> Self {
-        Self(Arc::new(Shared {
-            state: Mutex::new(Producer {
-                pending: Recent::new(),
-                sequence: 0,
-                ending: None,
-                closed: false,
-            }),
-            available: Condvar::new(),
-            contention_drops: AtomicUsize::new(0),
-            #[cfg(debug_assertions)]
-            dropped: _diagnostics.then(|| AtomicUsize::new(0)),
-            #[cfg(test)]
-            test_output: None,
-        }))
-    }
-
     pub(crate) fn send(&self, input: Input) {
-        #[cfg(test)]
-        if let Some(output) = &self.0.test_output {
-            let _ = output.send(input);
-            return;
-        }
         let timestamp_us = observation_time();
-        // Only contend briefly with queue manipulation. Forwarding never parks
-        // here, even if a peer is preempted while holding the mutex.
-        let state = (0..OBSERVATION_LOCK_ATTEMPTS).find_map(|_| match self.0.state.try_lock() {
-            Ok(state) => Some(state),
-            Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
-            Err(TryLockError::WouldBlock) => {
-                std::hint::spin_loop();
-                None
-            }
-        });
-        let Some(mut state) = state else {
-            self.0.contention_drops.fetch_add(1, Ordering::Relaxed);
-            #[cfg(debug_assertions)]
-            if let Some(dropped) = &self.0.dropped {
-                dropped.fetch_add(1, Ordering::Relaxed);
-            }
-            return;
-        };
-        if state.closed {
-            return;
-        }
         let size = match &input {
             Input::Message(_, bytes) => bytes.capacity(),
             _ => 0,
         };
-        // Allocate sequences under the same lock as publication. Contention drops
-        // are reflected as gaps at the next publication, without replay or reordering.
-        let observation = state.observe(
-            input,
-            self.0.contention_drops.swap(0, Ordering::Relaxed),
-            timestamp_us,
-        );
-        let wake = state.pending.items.is_empty();
-        let _evicted = state.pending.push(observation, size);
-        #[cfg(debug_assertions)]
-        if let Some(dropped) = &self.0.dropped {
-            dropped.fetch_add(_evicted, Ordering::Relaxed);
-        }
-        drop(state);
-        if wake {
-            self.0.available.notify_one();
+        let reservation = if size > 0 {
+            match ByteReservation::reserve(&self.metrics.queued_bytes, size) {
+                Some(reservation) => Some(reservation),
+                None => {
+                    self.metrics.record_drop();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if self
+            .sender
+            .try_send(QueuedInput {
+                timestamp_us,
+                input,
+                _reservation: reservation,
+            })
+            .is_err()
+        {
+            self.metrics.record_drop();
         }
     }
 }
@@ -300,6 +289,7 @@ impl EndpointQueue {
 
 pub struct Capture {
     observer: Observer,
+    ending: Arc<Mutex<Option<(Input, u64)>>>,
     delivered: Receiver<()>,
     shutdown: Arc<OnceLock<Instant>>,
     endpoint_thread: thread::Thread,
@@ -317,8 +307,15 @@ impl Capture {
         diagnostics: bool,
     ) -> Self {
         let (finished, delivered) = mpsc::channel();
-        let observer = Observer::new(diagnostics);
+        let (sender, observations) = mpsc::sync_channel::<QueuedInput>(QUEUE_CAPACITY);
+        let metrics = Arc::new(IngressMetrics::new());
+        let observer = Observer {
+            sender,
+            metrics: Arc::clone(&metrics),
+        };
         observer.send(Input::Started);
+        let ending = Arc::new(Mutex::new(None));
+        let capture_ending = Arc::clone(&ending);
         let encoder = Encoder::new(
             Uuid::new_v4().to_string(),
             server,
@@ -326,7 +323,6 @@ impl Capture {
             agent,
             include_payloads,
         );
-        let shared = Arc::clone(&observer.0);
         let records = Arc::new(EndpointQueue::new());
         let endpoint_records = Arc::clone(&records);
 
@@ -344,10 +340,18 @@ impl Capture {
         thread::Builder::new()
             .name("scoop-capture".into())
             .spawn(move || {
+                let mut sequence = 0_u64;
                 #[cfg(debug_assertions)]
                 let mut next_diagnostic = Instant::now() + DIAGNOSTIC_INTERVAL;
 
-                while let Some(observation) = shared.receive() {
+                for queued in observations {
+                    let skipped = metrics.unreported_drops.swap(0, Ordering::Relaxed);
+                    sequence += 1 + skipped as u64;
+                    let observation = Observation {
+                        sequence,
+                        timestamp_us: queued.timestamp_us,
+                        input: queued.input,
+                    };
                     if let Some(line) = encoder.encode(observation) {
                         records.push(line);
                     } else {
@@ -355,20 +359,39 @@ impl Capture {
                     }
                     #[cfg(debug_assertions)]
                     if diagnostics && Instant::now() >= next_diagnostic {
-                        report_diagnostics(&shared, &records);
+                        report_diagnostics(&metrics, &records);
                         next_diagnostic = Instant::now() + DIAGNOSTIC_INTERVAL;
+                    }
+                }
+                if let Some((input, timestamp_us)) = capture_ending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                {
+                    let skipped = metrics.unreported_drops.swap(0, Ordering::Relaxed);
+                    sequence += 1 + skipped as u64;
+                    let observation = Observation {
+                        sequence,
+                        timestamp_us,
+                        input,
+                    };
+                    if let Some(line) = encoder.encode(observation) {
+                        records.push(line);
+                    } else {
+                        records.discard_in_flight();
                     }
                 }
                 records.close();
                 #[cfg(debug_assertions)]
                 if diagnostics {
-                    report_diagnostics(&shared, &records);
+                    report_diagnostics(&metrics, &records);
                 }
             })
             .expect("spawn capture worker");
 
         Self {
             observer,
+            ending,
             delivered,
             shutdown,
             endpoint_thread,
@@ -388,22 +411,9 @@ impl Capture {
         let deadline = Instant::now() + SHUTDOWN_BUDGET;
         let _ = self.shutdown.set(deadline);
         self.endpoint_thread.unpark();
-        {
-            let mut state = self
-                .observer
-                .0
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let skipped = self.observer.0.contention_drops.swap(0, Ordering::Relaxed);
-            state.ending = Some(state.observe(
-                Input::Ended(reason, exit_code, signal),
-                skipped,
-                observation_time(),
-            ));
-            state.closed = true;
-        }
-        self.observer.0.available.notify_one();
+        *self.ending.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((Input::Ended(reason, exit_code, signal), observation_time()));
+        drop(self.observer);
         let _ = self
             .delivered
             .recv_timeout(deadline.saturating_duration_since(Instant::now()));
@@ -411,17 +421,9 @@ impl Capture {
 }
 
 #[cfg(debug_assertions)]
-fn report_diagnostics(shared: &Shared, records: &EndpointQueue) {
-    let observation_drops = shared
-        .dropped
-        .as_ref()
-        .map_or(0, |count| count.load(Ordering::Relaxed));
-    let observation_bytes = shared
-        .state
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .pending
-        .bytes;
+fn report_diagnostics(metrics: &IngressMetrics, records: &EndpointQueue) {
+    let observation_drops = metrics.total_drops.load(Ordering::Relaxed);
+    let observation_bytes = metrics.queued_bytes.load(Ordering::Relaxed);
     let endpoint_bytes = records
         .state
         .lock()

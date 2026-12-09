@@ -91,11 +91,11 @@ its terminating LF so a response follows its request in the capture sequence.
 If a pipe write fails, the capture can therefore contain data that Scoop saw
 but the peer did not receive. The capture worker parses, redacts, and serializes
 records. A separate worker handles destination I/O and retries. Each queue is
-bounded independently by 32 items and 16 MiB of buffer capacity. Both queues
-evict the oldest items to make room for newer events, and deliver what remains
-in FIFO order. Observation makes a bounded number of nonblocking attempts to
-acquire the queue, then skips the event if the queue remains busy. Workers and framers also use temporary
-buffers in addition to the queues.
+bounded independently by 32 items and 16 MiB of buffer capacity. The
+observation queue is lock-free and drops new observations when full without
+blocking forwarding. The endpoint queue evicts the oldest items to make room
+for newer events, and delivers what remains in FIFO order. Workers and framers
+also use temporary buffers in addition to the queues.
 Delivery is best effort. Sequence gaps indicate capture losses. In a debug build,
 pass `--diagnostics` for queue occupancy in bytes, cumulative drop counters,
 and endpoint retry and connection state on stderr. Capture reports are emitted
