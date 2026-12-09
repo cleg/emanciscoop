@@ -1,0 +1,6 @@
+/target/
+/captures/
+.DS_Store
+.env
+.env.local
+.env.*.local
