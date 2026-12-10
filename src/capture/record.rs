@@ -16,6 +16,11 @@ pub(super) struct Encoder {
     include_payloads: bool,
 }
 
+pub(super) struct Encoded {
+    pub(super) set_agent: Option<Vec<u8>>,
+    pub(super) record: Option<Vec<u8>>,
+}
+
 impl Encoder {
     pub(super) fn new(
         capture_id: String,
@@ -33,71 +38,148 @@ impl Encoder {
         }
     }
 
-    pub(super) fn encode(&self, observation: Observation) -> Option<Vec<u8>> {
-        let mut record = Record {
-            version: 1,
-            capture_id: &self.capture_id,
-            sequence: observation.sequence,
-            timestamp_us: observation.timestamp_us,
-            transport: "stdio",
-            server: &self.server,
-            server_id: self.server_id.as_deref(),
-            agent: self.agent.as_deref(),
-            event: Event::CaptureStarted,
-        };
+    pub(super) fn encode(&mut self, observation: Observation) -> Encoded {
+        let mut set_agent = None;
         match observation.input {
-            Input::Started => record.line(),
-            Input::Ended(reason, exit_code, signal) => {
-                record.event = Event::CaptureEnded {
-                    reason,
-                    exit_code,
-                    signal,
-                };
-                record.line()
-            }
-            Input::Oversized(direction) => {
-                record.event = Event::unparsed(direction, FrameError::FrameTooLarge);
-                record.line()
-            }
-            Input::Incomplete(direction) => {
-                record.event = Event::unparsed(direction, FrameError::InvalidMessage);
-                record.line()
-            }
+            Input::Started => Encoded {
+                set_agent: None,
+                record: self.record(observation.sequence, observation.timestamp_us, Event::CaptureStarted).line(),
+            },
+            Input::Ended(reason, exit_code, signal) => Encoded {
+                set_agent: None,
+                record: self
+                    .record(
+                        observation.sequence,
+                        observation.timestamp_us,
+                        Event::CaptureEnded {
+                            reason,
+                            exit_code,
+                            signal,
+                        },
+                    )
+                    .line(),
+            },
+            Input::Oversized(direction) => Encoded {
+                set_agent: None,
+                record: self
+                    .record(
+                        observation.sequence,
+                        observation.timestamp_us,
+                        Event::unparsed(direction, FrameError::FrameTooLarge),
+                    )
+                    .line(),
+            },
+            Input::Incomplete(direction) => Encoded {
+                set_agent: None,
+                record: self
+                    .record(
+                        observation.sequence,
+                        observation.timestamp_us,
+                        Event::unparsed(direction, FrameError::InvalidMessage),
+                    )
+                    .line(),
+            },
             Input::Message(direction, bytes) => {
                 let invalid = || Event::unparsed(direction, FrameError::InvalidMessage);
                 let Ok(mut body) = serde_json::from_slice::<Value>(&bytes) else {
-                    record.event = invalid();
-                    return record.line();
+                    return Encoded {
+                        set_agent: None,
+                        record: self.record(observation.sequence, observation.timestamp_us, invalid()).line(),
+                    };
                 };
                 let Some(message_type) = MessageType::classify(&body) else {
-                    record.event = invalid();
-                    return record.line();
+                    return Encoded {
+                        set_agent: None,
+                        record: self.record(observation.sequence, observation.timestamp_us, invalid()).line(),
+                    };
                 };
+                if self.agent.is_none()
+                    && matches!(direction, Direction::ClientToServer)
+                    && body.get("method").and_then(Value::as_str) == Some("initialize")
+                    && let Some(detected) = body
+                        .pointer("/params/clientInfo/name")
+                        .and_then(Value::as_str)
+                        .and_then(crate::agent::normalize_client_name)
+                {
+                    set_agent = self.set_agent_line(&detected);
+                    self.agent = Some(detected);
+                }
+                let payload_bytes = bytes.len();
                 if self.include_payloads {
                     redact(&mut body);
                 }
-                let mut message = Message::new(direction, message_type, &body);
+                let mut message = Message::new(direction, message_type, &body, payload_bytes);
                 if self.include_payloads {
                     message.payload = Some(&body);
                     message.payload_status = PayloadStatus::Included;
                 }
-                record.event = Event::Message(message);
+                let mut record = self.record(
+                    observation.sequence,
+                    observation.timestamp_us,
+                    Event::Message(message),
+                );
                 if let Some(line) = record.line() {
-                    return Some(line);
+                    return Encoded {
+                        set_agent,
+                        record: Some(line),
+                    };
                 }
                 if let Event::Message(message) = &mut record.event
                     && message.payload.take().is_some()
                 {
                     message.payload_status = PayloadStatus::TooLarge;
                     if let Some(line) = record.line() {
-                        return Some(line);
+                        return Encoded {
+                            set_agent,
+                            record: Some(line),
+                        };
                     }
                 }
                 record.event = Event::unparsed(direction, FrameError::FrameTooLarge);
-                record.line()
+                Encoded {
+                    set_agent,
+                    record: record.line(),
+                }
             }
         }
     }
+
+    fn record<'a>(&'a self, sequence: u64, timestamp_us: u64, event: Event<'a>) -> Record<'a> {
+        Record {
+            version: 1,
+            capture_id: &self.capture_id,
+            sequence,
+            timestamp_us,
+            transport: "stdio",
+            server: &self.server,
+            server_id: self.server_id.as_deref(),
+            agent: self.agent.as_deref(),
+            event,
+        }
+    }
+
+    fn set_agent_line(&self, agent: &str) -> Option<Vec<u8>> {
+        let message = SetAgent {
+            kind: "set_agent",
+            version: 1,
+            capture_id: &self.capture_id,
+            agent,
+        };
+        let mut line = LimitedLine(Vec::with_capacity(128));
+        serde_json::to_writer(&mut line, &message).ok()?;
+        let LimitedLine(mut bytes) = line;
+        append_bounded(&mut bytes, b"\n", MAX_RECORD_BYTES + 1);
+        Some(bytes)
+    }
+}
+
+#[derive(Serialize)]
+struct SetAgent<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    version: u8,
+    capture_id: &'a str,
+    agent: &'a str,
 }
 
 #[derive(Serialize)]
@@ -201,6 +283,7 @@ struct Message<'a> {
     tool_name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     result_is_error: Option<bool>,
+    payload_bytes: usize,
     payload_status: PayloadStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     payload: Option<&'a Value>,
@@ -247,7 +330,7 @@ impl MessageType {
 }
 
 impl<'a> Message<'a> {
-    fn new(direction: Direction, message_type: MessageType, body: &'a Value) -> Self {
+    fn new(direction: Direction, message_type: MessageType, body: &'a Value, payload_bytes: usize) -> Self {
         let rpc_id = body.get("id");
         let method = body.get("method");
         let result = body.get("result");
@@ -268,6 +351,7 @@ impl<'a> Message<'a> {
             method,
             tool_name,
             result_is_error,
+            payload_bytes,
             payload_status: PayloadStatus::Omitted,
             payload: None,
         }
@@ -347,7 +431,7 @@ mod tests {
     use super::*;
 
     fn encode_message(include_payloads: bool, json: &[u8]) -> Value {
-        let encoder = Encoder::new(
+        let mut encoder = Encoder::new(
             "cap-1".to_owned(),
             "fixture".to_owned(),
             Some("srv-1".to_owned()),
@@ -360,6 +444,7 @@ mod tests {
                 timestamp_us: 42,
                 input: Input::Message(Direction::ClientToServer, json.to_vec()),
             })
+            .record
             .expect("encoded record");
         assert!(line.ends_with(b"\n"));
         assert!(line.len() - 1 <= MAX_RECORD_BYTES);

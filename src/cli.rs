@@ -13,6 +13,23 @@ pub const USAGE: &str = usage!(" [--diagnostics]");
 pub const USAGE: &str = usage!("");
 const MAX_LABEL_BYTES: usize = 1024;
 
+pub const SUBVERSION: u32 = 1;
+
+pub fn version_string() -> String {
+    format!(
+        "emanciscoop {}+{} ({})",
+        env!("CARGO_PKG_VERSION"),
+        SUBVERSION,
+        env!("EMANCISCOOP_GIT_REV")
+    )
+}
+
+pub enum Action {
+    Run(Config),
+    Help,
+    Version,
+}
+
 pub struct Config {
     pub server: String,
     pub server_id: Option<String>,
@@ -23,10 +40,11 @@ pub struct Config {
     pub command: Vec<OsString>,
 }
 
-pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, &'static str> {
+pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, &'static str> {
     let mut args = args.into_iter();
     match args.next().as_deref().and_then(|arg| arg.to_str()) {
-        Some("--help" | "-h") => return Ok(None),
+        Some("--help" | "-h") => return Ok(Action::Help),
+        Some("--version" | "-V") => return Ok(Action::Version),
         Some("stdio") => {}
         _ => return Err("expected the stdio transport"),
     }
@@ -43,7 +61,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>,
     let diagnostics = false;
     loop {
         match args.next().as_deref().and_then(|arg| arg.to_str()) {
-            Some("--help" | "-h") => return Ok(None),
+            Some("--help" | "-h") => return Ok(Action::Help),
+            Some("--version" | "-V") => return Ok(Action::Version),
             Some("--") => break,
             Some("--server") if server.is_none() => {
                 server = args.next().and_then(|name| name.into_string().ok());
@@ -99,7 +118,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>,
         return Err("missing server command");
     }
 
-    Ok(Some(Config {
+    Ok(Action::Run(Config {
         server,
         server_id,
         agent,
@@ -120,7 +139,7 @@ mod tests {
 
     #[test]
     fn preserves_child_args_after_separator() {
-        let config = parse(os(&[
+        let Action::Run(config) = parse(os(&[
             "stdio",
             "--server",
             "fixture",
@@ -135,8 +154,9 @@ mod tests {
             "--",
             "tail",
         ]))
-        .unwrap()
-        .unwrap();
+        .unwrap() else {
+            panic!("expected Run action");
+        };
 
         assert_eq!(config.server, "fixture");
         assert_eq!(config.server_id.as_deref(), Some("srv-1"));
@@ -180,5 +200,12 @@ mod tests {
             "cmd",
         ]));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn parses_version_flag() {
+        assert!(matches!(parse(os(&["--version"])), Ok(Action::Version)));
+        assert!(matches!(parse(os(&["-V"])), Ok(Action::Version)));
+        assert!(version_string().starts_with("emanciscoop "));
     }
 }

@@ -316,7 +316,7 @@ impl Capture {
         observer.send(Input::Started);
         let ending = Arc::new(Mutex::new(None));
         let capture_ending = Arc::clone(&ending);
-        let encoder = Encoder::new(
+        let mut encoder = Encoder::new(
             Uuid::new_v4().to_string(),
             server,
             server_id,
@@ -352,7 +352,11 @@ impl Capture {
                         timestamp_us: queued.timestamp_us,
                         input: queued.input,
                     };
-                    if let Some(line) = encoder.encode(observation) {
+                    let encoded = encoder.encode(observation);
+                    if let Some(control) = encoded.set_agent {
+                        records.push(control);
+                    }
+                    if let Some(line) = encoded.record {
                         records.push(line);
                     } else {
                         records.discard_in_flight();
@@ -375,7 +379,11 @@ impl Capture {
                         timestamp_us,
                         input,
                     };
-                    if let Some(line) = encoder.encode(observation) {
+                    let encoded = encoder.encode(observation);
+                    if let Some(control) = encoded.set_agent {
+                        records.push(control);
+                    }
+                    if let Some(line) = encoded.record {
                         records.push(line);
                     } else {
                         records.discard_in_flight();
