@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -58,7 +58,7 @@ fn proxy(command: &[OsString], capture: Option<&Capture>) -> ProxyOutcome {
     match forward(command, capture) {
         Ok(outcome) => outcome,
         Err(error) => {
-            eprintln!("emanciscoop: stdio transport failed: {error}");
+            let _ = writeln!(io::stderr(), "emanciscoop: stdio transport failed: {error}");
             ProxyOutcome {
                 status: None,
                 reason: EndReason::IoError,
@@ -80,11 +80,12 @@ fn forward(command: &[OsString], capture: Option<&Capture>) -> io::Result<ProxyO
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
+        .process_group(0)
         .spawn()
     {
         Ok(child) => child,
         Err(error) => {
-            eprintln!("emanciscoop: could not start server: {error}");
+            let _ = writeln!(io::stderr(), "emanciscoop: could not start server: {error}");
             return Ok(ProxyOutcome {
                 status: None,
                 reason: EndReason::SpawnFailed,
@@ -119,8 +120,6 @@ fn forward_pipes(
     let mut output_notice = wake.sender.try_clone()?;
     let mut server_in = child.stdin.take().expect("piped server stdin");
     let mut server_out = child.stdout.take().expect("piped server stdout");
-    let _client_in_flags = Nonblocking::new(&client_in)?;
-    let _client_out_flags = Nonblocking::new(&client_out)?;
     set_nonblocking(server_in.as_fd())?;
     set_nonblocking(server_out.as_fd())?;
     let (pipe_results, results) = mpsc::channel();
@@ -148,6 +147,7 @@ fn forward_pipes(
                     let mut result = copy(
                         &mut client_in,
                         &mut server_in,
+                        None,
                         &mut request_frames,
                         &input_stop,
                     );
@@ -169,6 +169,7 @@ fn forward_pipes(
                 let result = copy(
                     &mut server_out,
                     &mut client_out,
+                    Some(libc::PIPE_BUF),
                     &mut response_frames,
                     &output_stop,
                 );
@@ -268,15 +269,22 @@ fn supervise(
     loop {
         wake.clear()?;
         let signal = wake.pending_signal.swap(0, Ordering::Relaxed) as libc::c_int;
-        if signal != 0 && interrupted_signal.is_none() {
-            interrupted_signal = Some(signal);
-            reason = EndReason::Interrupted;
-            let _ = stop_input.shutdown(Shutdown::Write);
-            if status.is_none() {
-                // A child we have not reaped still owns this PID.
-                unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+        if signal != 0 {
+            if interrupted_signal.is_none() {
+                interrupted_signal = Some(signal);
+                reason = EndReason::Interrupted;
+                let _ = stop_input.shutdown(Shutdown::Write);
+                if status.is_none() {
+                    // A child we have not reaped still owns this PID.
+                    unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+                }
+                deadline = Some(Instant::now() + SIGNAL_GRACE);
+            } else if status.is_none() {
+                let _ = child.kill();
+                status = Some(child.wait()?);
+                termination_signal = Some(signal);
+                break;
             }
-            deadline = Some(Instant::now() + SIGNAL_GRACE);
         }
 
         if status.is_none() {
@@ -299,7 +307,10 @@ fn supervise(
                 }
             };
             if let Err(error) = result {
-                eprintln!("emanciscoop: {stream} forwarding failed: {error}");
+                let _ = writeln!(
+                    io::stderr(),
+                    "emanciscoop: {stream} forwarding failed: {error}"
+                );
                 if interrupted_signal.is_none() {
                     reason = EndReason::IoError;
                     let _ = stop_input.shutdown(Shutdown::Write);
@@ -340,6 +351,7 @@ fn supervise(
 fn copy(
     source: &mut (impl AsFd + Read),
     destination: &mut (impl AsFd + Write),
+    blocking_write_chunk: Option<usize>,
     frames: &mut Option<Framer>,
     stop: &UnixStream,
 ) -> io::Result<()> {
@@ -357,7 +369,15 @@ fn copy(
             frames.push(bytes);
         }
         while !bytes.is_empty() {
-            match destination.write(bytes) {
+            let chunk = if let Some(limit) = blocking_write_chunk {
+                if !wait_ready(destination.as_fd(), libc::POLLOUT, stop)? {
+                    return Ok(());
+                }
+                &bytes[..bytes.len().min(limit)]
+            } else {
+                bytes
+            };
+            match destination.write(chunk) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(written) => bytes = &bytes[written..],
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -380,41 +400,18 @@ fn retryable(error: &io::Error) -> bool {
     )
 }
 
-struct Nonblocking(Option<File>);
-
-impl Nonblocking {
-    fn new(file: &File) -> io::Result<Self> {
-        let duplicate = File::from(file.as_fd().try_clone_to_owned()?);
-        let changed = set_nonblocking(duplicate.as_fd())?;
-        Ok(Self(changed.then_some(duplicate)))
-    }
-}
-
-impl Drop for Nonblocking {
-    fn drop(&mut self) {
-        if let Some(file) = &self.0 {
-            let fd = file.as_raw_fd();
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-            if flags != -1 {
-                unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
-            }
-        }
-    }
-}
-
-fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<bool> {
+fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
     let fd = fd.as_raw_fd();
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags == -1 {
         return Err(io::Error::last_os_error());
     }
-    if flags & libc::O_NONBLOCK != 0 {
-        return Ok(false);
-    }
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+    if flags & libc::O_NONBLOCK == 0
+        && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1
+    {
         return Err(io::Error::last_os_error());
     }
-    Ok(true)
+    Ok(())
 }
 
 fn wait_ready(fd: BorrowedFd<'_>, events: libc::c_short, stop: &UnixStream) -> io::Result<bool> {

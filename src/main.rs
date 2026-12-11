@@ -4,6 +4,7 @@ mod cli;
 mod endpoint;
 mod stdio;
 
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -18,24 +19,36 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(error) => {
-            eprintln!("emanciscoop: {error}\n{}", cli::USAGE);
+            let _ = writeln!(io::stderr(), "emanciscoop: {error}\n{}", cli::USAGE);
             return ExitCode::from(2);
         }
     };
 
-    let agent = config.agent.or_else(agent::detect_from_ancestors);
+    #[cfg(not(debug_assertions))]
+    let diagnostics = {
+        if config.diagnostics {
+            let _ = writeln!(
+                io::stderr(),
+                "emanciscoop: --diagnostics is ignored in release builds"
+            );
+        }
+        false
+    };
+    #[cfg(debug_assertions)]
+    let diagnostics = config.diagnostics;
+
     let capture = match endpoint::EmancipeConfig::from_environment() {
         Ok(endpoint) => Some(capture::Capture::start(
             config.server,
             config.server_id,
-            agent,
+            config.agent,
             config.include_payloads,
             config.max_frame_bytes,
             endpoint,
-            config.diagnostics,
+            diagnostics,
         )),
         Err(error) => {
-            eprintln!("emanciscoop: capture disabled: {error}");
+            let _ = writeln!(io::stderr(), "emanciscoop: capture disabled: {error}");
             None
         }
     };

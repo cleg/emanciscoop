@@ -1,7 +1,8 @@
 use std::path::Path;
 
+use crate::cli::MAX_LABEL_BYTES;
+
 const MAX_ANCESTORS: usize = 10;
-const MAX_LABEL_BYTES: usize = 1024;
 
 /// Detects the hosting MCP agent by walking up the parent process chain.
 pub fn detect_from_ancestors() -> Option<String> {
@@ -74,26 +75,19 @@ fn truncate_label(label: &str) -> Option<String> {
 }
 
 fn detect_from_process(path: Option<&str>, argv: &[String]) -> Option<String> {
-    if let Some(path) = path {
-        if let Some(app) = app_bundle_name(path) {
-            if !is_ignored_app(app) {
-                return Some(normalize_app_name(app).to_owned());
-            }
-            return None;
+    let path = path?;
+    if let Some(app) = app_bundle_name(path) {
+        return known_app_agent(app).map(ToOwned::to_owned);
+    }
+    if let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if let Some(known) = known_executable_agent(&lower) {
+            return Some(known.to_owned());
         }
-        if let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) {
-            let lower = name.to_ascii_lowercase();
-            if let Some(known) = known_executable_agent(&lower) {
-                return Some(known.to_owned());
-            }
-            if is_runtime(&lower) {
-                if let Some(agent) = detect_from_runtime_argv(argv) {
-                    return Some(agent.to_owned());
-                }
-            }
-            if is_ignored_executable(&lower) {
-                return None;
-            }
+        if is_runtime(&lower)
+            && let Some(agent) = detect_from_runtime_argv(argv)
+        {
+            return Some(agent.to_owned());
         }
     }
     None
@@ -112,36 +106,19 @@ fn app_bundle_name(path: &str) -> Option<&str> {
     None
 }
 
-fn normalize_app_name(bundle: &str) -> &str {
+fn known_app_agent(bundle: &str) -> Option<&'static str> {
     match bundle {
-        "Visual Studio Code" | "Visual Studio Code - Insiders" => "VS Code",
-        "Claude" => "Claude",
-        "Cursor" => "Cursor",
-        "Windsurf" => "Windsurf",
-        "Zed" => "Zed",
-        "Antigravity" => "Antigravity",
-        "Goose" => "Goose",
-        "Emancipe" => "Emancipe",
-        "Kiro" => "Kiro",
-        other => other,
+        "Visual Studio Code" | "Visual Studio Code - Insiders" => Some("VS Code"),
+        "Claude" => Some("Claude"),
+        "Cursor" => Some("Cursor"),
+        "Windsurf" => Some("Windsurf"),
+        "Zed" => Some("Zed"),
+        "Antigravity" => Some("Antigravity"),
+        "Goose" => Some("Goose"),
+        "Emancipe" => Some("Emancipe"),
+        "Kiro" => Some("Kiro"),
+        _ => None,
     }
-}
-
-fn is_ignored_app(bundle: &str) -> bool {
-    matches!(
-        bundle.to_ascii_lowercase().as_str(),
-        "terminal"
-            | "iterm"
-            | "iterm2"
-            | "ghostty"
-            | "warp"
-            | "alacritty"
-            | "wezterm"
-            | "kitty"
-            | "hyper"
-            | "rio"
-            | "tabby"
-    )
 }
 
 fn known_executable_agent(lower_name: &str) -> Option<&'static str> {
@@ -170,77 +147,55 @@ fn is_runtime(lower_name: &str) -> bool {
         || lower_name.starts_with("ruby")
 }
 
-fn is_ignored_executable(lower_name: &str) -> bool {
-    matches!(
-        lower_name,
-        "sh" | "bash"
-            | "zsh"
-            | "fish"
-            | "dash"
-            | "tcsh"
-            | "csh"
-            | "env"
-            | "npx"
-            | "npm"
-            | "pnpm"
-            | "yarn"
-            | "bunx"
-            | "uv"
-            | "uvx"
-            | "pipx"
-            | "mise"
-            | "asdf"
-            | "direnv"
-            | "timeout"
-            | "caffeinate"
-            | "login"
-            | "sudo"
-            | "tmux"
-            | "screen"
-            | "osascript"
-            | "open"
-            | "emanciscoop"
-            | "launchd"
-            | "init"
-            | "systemd"
-    )
-}
-
 fn detect_from_runtime_argv(argv: &[String]) -> Option<&'static str> {
     for arg in argv.iter().skip(1) {
+        if arg.starts_with('-') {
+            continue;
+        }
         let lower = arg.to_ascii_lowercase();
-        if lower.contains("claude-code") || lower.contains("@anthropic-ai/claude") {
+        if lower.contains("@anthropic-ai/claude") || has_path_segment(&lower, "claude-code") {
             return Some("Claude Code");
         }
-        if lower.contains("gemini-cli") || lower.contains("@google/gemini") {
+        if lower.contains("@google/gemini") || has_path_segment(&lower, "gemini-cli") {
             return Some("Gemini CLI");
         }
-        if lower.contains("@openai/codex") || lower.ends_with("/codex") || lower == "codex" {
+        if lower.contains("@openai/codex") || has_path_segment(&lower, "codex") {
             return Some("Codex");
         }
-        if lower.contains("opencode") {
+        if has_path_segment(&lower, "opencode") {
             return Some("OpenCode");
         }
-        if lower.contains("goose") {
+        if has_path_segment(&lower, "goose") || has_path_segment(&lower, "goose-cli") {
             return Some("Goose");
         }
-        if lower.contains("cline") {
+        if has_path_segment(&lower, "cline") {
             return Some("Cline");
         }
-        if lower.contains("roo-code") {
+        if has_path_segment(&lower, "roo-code") {
             return Some("Roo Code");
         }
-        if lower.contains("aider") {
+        if has_path_segment(&lower, "aider") || has_path_segment(&lower, "aider-chat") {
             return Some("Aider");
         }
-        if lower.contains("@sourcegraph/amp") || lower.ends_with("/amp") {
+        if lower.contains("@sourcegraph/amp") || has_path_segment(&lower, "amp") {
             return Some("Amp");
         }
-        if lower.contains("mcp-inspector") || lower.contains("@modelcontextprotocol/inspector") {
+        if lower.contains("@modelcontextprotocol/inspector")
+            || has_path_segment(&lower, "mcp-inspector")
+        {
             return Some("MCP Inspector");
         }
     }
     None
+}
+
+fn has_path_segment(lower_arg: &str, needle: &str) -> bool {
+    lower_arg.split('/').any(|segment| {
+        segment == needle
+            || segment.strip_prefix(needle).is_some_and(|rest| {
+                rest == ".js" || rest == ".mjs" || rest == ".cjs" || rest == ".py"
+            })
+    })
 }
 
 struct ProcessInfo {
@@ -262,7 +217,6 @@ fn current_ppid() -> Option<u32> {
 
 #[cfg(target_os = "macos")]
 fn process_info(pid: u32) -> Option<ProcessInfo> {
-    use std::ffi::CStr;
     use std::mem::{MaybeUninit, size_of};
 
     let mut bsd = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
@@ -290,9 +244,9 @@ fn process_info(pid: u32) -> Option<ProcessInfo> {
         )
     };
     let path = if path_len > 0 {
-        CStr::from_bytes_until_nul(&path_buf[..=path_len as usize])
+        let len = (path_len as usize).min(path_buf.len());
+        std::str::from_utf8(&path_buf[..len])
             .ok()
-            .and_then(|s| s.to_str().ok())
             .map(ToOwned::to_owned)
     } else {
         None
@@ -367,7 +321,10 @@ fn macos_argv(pid: u32) -> Option<Vec<String>> {
         if pos >= data.len() {
             break;
         }
-        let rel_end = data[pos..].iter().position(|&b| b == 0).unwrap_or(data.len() - pos);
+        let rel_end = data[pos..]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(data.len() - pos);
         if let Ok(arg) = std::str::from_utf8(&data[pos..pos + rel_end]) {
             args.push(arg.to_owned());
         }
@@ -437,7 +394,10 @@ mod tests {
             Some("VS Code")
         );
         assert_eq!(
-            detect_from_process(Some("/Applications/Ghostty.app/Contents/MacOS/ghostty"), &[]),
+            detect_from_process(
+                Some("/Applications/Ghostty.app/Contents/MacOS/ghostty"),
+                &[]
+            ),
             None
         );
     }
@@ -464,9 +424,18 @@ mod tests {
 
     #[test]
     fn normalizes_initialize_client_names() {
-        assert_eq!(normalize_client_name("claude-code").as_deref(), Some("Claude Code"));
-        assert_eq!(normalize_client_name("cursor-vscode").as_deref(), Some("Cursor"));
-        assert_eq!(normalize_client_name("CustomAgent").as_deref(), Some("CustomAgent"));
+        assert_eq!(
+            normalize_client_name("claude-code").as_deref(),
+            Some("Claude Code")
+        );
+        assert_eq!(
+            normalize_client_name("cursor-vscode").as_deref(),
+            Some("Cursor")
+        );
+        assert_eq!(
+            normalize_client_name("CustomAgent").as_deref(),
+            Some("CustomAgent")
+        );
         assert_eq!(normalize_client_name("   "), None);
     }
 }

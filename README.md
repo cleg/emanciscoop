@@ -27,11 +27,12 @@ emanciscoop stdio --server fixture --server-id 73fa314e-148b-4e5a-a158-3db8a003d
 | `stdio` | Select the transport. Future transports can define their own flags. |
 | `--server <name>` | Required display label, usually the name of the server entry in the MCP client. Nonblank UTF-8, up to 1024 bytes. |
 | `--server-id <id>` | Optional stable ID of the saved Emancipé server. Scoop copies the opaque nonblank UTF-8 value into every record, up to 1024 bytes. |
-| `--agent <label>` | Optional display label for the agent or profile launching Scoop. Nonblank UTF-8, up to 1024 bytes. |
+| `--agent <label>` | Optional explicit display label for the agent or profile launching Scoop. Nonblank UTF-8, up to 1024 bytes. When omitted, Scoop auto-detects the agent with priority: `--agent` > MCP `initialize` `params.clientInfo.name` > known parent process ancestors. |
 | `--endpoint emancipe` | Select the Emancipé receiver. v1 accepts this flag once. |
 | `--include-payloads` | Include redacted JSON-RPC bodies. Metadata capture is the default. |
 | `--max-frame-bytes <bytes>` | Set the maximum stdio frame size to inspect. The default is 262144 bytes (256 KiB). Choose a value from 1 to 8388608 bytes (8 MiB). The limit excludes the LF or CRLF terminator. |
-| `--diagnostics` | Enable capture queue, drop, and endpoint status reports on stderr. Available in debug builds only. |
+| `--diagnostics` | Enable capture queue, drop, and endpoint status reports on stderr in debug builds. Accepted and ignored with a single stderr notice in release builds. |
+| `--version`, `-V` | Print the Scoop version and git revision, then exit. |
 | `EMANCISCOOP_EMANCIPE_ADDR` | Numeric loopback IP and nonzero port of the receiver opened by Emancipé, for example `127.0.0.1:49152` or `[::1]:49152`. |
 | `EMANCISCOOP_EMANCIPE_TOKEN` | Token issued by Emancipé for the current listener. Nonblank UTF-8, up to 4096 bytes. |
 
@@ -202,6 +203,7 @@ Emancipé build with the matching receive limit for captures with large payloads
     "rpc_id": 7,
     "method": "tools/call",
     "tool_name": "echo",
+    "payload_bytes": 89,
     "payload_status": "omitted"
   }
 }
@@ -211,32 +213,37 @@ Emancipé build with the matching receive limit for captures with large payloads
 | --- | --- |
 | `version` | Integer wire version. This contract uses `1`. |
 | `capture_id` | UUID string for one proxy invocation in stdio mode. Independent of the server label and any future MCP session ID. |
-| `sequence` | Positive integer that starts at 1 and increases within the capture. Assign it before queuing so dropped records can leave gaps. |
+| `sequence` | Positive integer that starts at 1 and increases strictly within the capture. Dropped ingress observations leave gaps at the drop point. |
 | `timestamp_us` | Integer UTC Unix time in microseconds, taken when Scoop observes the frame. Use sequence for ordering. |
 | `transport` | Transport identifier. v1 defines `stdio`. |
 | `server` | The configured display label. It may repeat across captures. |
 | `server_id` | Optional opaque ID of a saved Emancipé server. Present on every event, including `capture_started` and `capture_ended`, when supplied via `--server-id`. |
-| `agent` | Optional display label supplied via `--agent`. Included on every event, including `capture_started` and `capture_ended`. Omitted when no label is supplied. |
+| `agent` | Optional display label for the hosting agent. Supplied explicitly via `--agent`, or auto-detected from MCP `initialize` `params.clientInfo.name` (highest automatic priority) or known parent process ancestors. Included on events once known; omitted when neither supplied nor detected. |
 | `event` | Object discriminated by its `type` field. |
 
 | Event type | Fields beyond `type` |
 | --- | --- |
 | `capture_started` | None. |
-| `message` | Required `direction` (`client_to_server` or `server_to_client`), `message_type` (`request`, `notification`, `response`, or `error_response`), and `payload_status`. Optional `rpc_id` preserves a string, integer, or explicit null. `method` is present on requests and notifications. `tool_name` is present when known on a `tools/call` request. `result_is_error` reflects a boolean `result.isError` when present, including in metadata mode. `payload` is present only when `payload_status` is `included`. |
-| `unparsed_frame` | Required `direction` and `reason` (`invalid_message` for malformed or unterminated frames, or `frame_too_large` when a frame or its metadata exceeds the size limit). Contains no raw frame bytes. |
+| `agent_detected` | Required `agent` string. Emitted before an `initialize` request when `params.clientInfo.name` establishes or refines an auto-detected agent label (never emitted when `--agent` was set explicitly). |
+| `message` | Required `direction` (`client_to_server` or `server_to_client`), `message_type` (`request`, `notification`, `response`, or `error_response`), `payload_bytes` (raw wire byte length of the JSON-RPC frame excluding its line terminator), and `payload_status`. Optional `rpc_id` preserves a string, integer, or explicit null. `method` is present on requests and notifications. `tool_name` is present when known on a `tools/call` request. `result_is_error` reflects a boolean `result.isError` when present, including in metadata mode. `payload` is present only when `payload_status` is `included`. |
+| `unparsed_frame` | Required `direction` and `reason` (`invalid_message` for malformed, unterminated, or unsupported frames such as JSON-RPC batch arrays per MCP 2025-06-18, or `frame_too_large` when a frame or its metadata exceeds the size limit). Contains no raw frame bytes. |
 | `capture_ended` | Required `reason` (`child_exited`, `spawn_failed`, `io_error`, or `interrupted`). Optional integer `exit_code` or `signal` when available. |
 
 `payload_status` is `omitted` in metadata mode, `included` when a redacted
 JSON-RPC object fits the record limit, or `too_large` when the record falls
 back to metadata. If oversized metadata still cannot fit, emit a
-`frame_too_large` event. Scoop replaces values of known secret-bearing fields,
-such as authorization headers, cookies, passwords, API keys, and tokens, with
-`[REDACTED]` anywhere in the captured JSON. Field matching ignores ASCII case
-and punctuation. Recognized credential suffixes also cover prefixed keys such
-as `openai_api_key` and `github_access_token`. Generic pagination fields such
-as `page_token` remain visible. Free-form payloads can contain sensitive data,
-which is why body capture is opt-in. Captures contain neither the endpoint
-handshake nor child environment variables.
+`frame_too_large` event. When `payload` is included, it is normalized
+re-serialized JSON (sorted object keys, standard JSON number representation)
+rather than raw wire bytes. Scoop replaces values of known secret-bearing
+fields, such as authorization headers, cookies, passwords, credentials, session
+IDs, API keys, and tokens, with `[REDACTED]` anywhere in the captured JSON,
+including `{"name": "…", "value": "…"}` / `{"key": "…", "value": "…"}` header
+pairs. Field matching ignores ASCII case and punctuation. Recognized credential
+suffixes also cover prefixed keys such as `openai_api_key` and
+`github_access_token`. Generic pagination fields such as `page_token` remain
+visible. Free-form payloads can contain sensitive data, which is why body
+capture is opt-in. Captures contain neither the endpoint handshake nor child
+environment variables.
 
 Consumers should tolerate unknown fields and skip unknown event types in a
 supported version. Reject unsupported wire versions. Deduplicate by

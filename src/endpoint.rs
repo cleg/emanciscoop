@@ -1,5 +1,6 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::fd::AsRawFd;
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -102,26 +103,27 @@ fn write_line(
     shutdown: &OnceLock<Instant>,
 ) -> io::Result<()> {
     let deadline = io_deadline(shutdown);
-    let mut partial = false;
     while !line.is_empty() {
-        let shutdown_deadline = shutdown.get().copied();
-        if partial || shutdown_deadline.is_some() {
-            stream.set_write_timeout(Some(time_left(
-                deadline.min(shutdown_deadline.unwrap_or(deadline)),
-            )?))?;
-        }
+        let effective = deadline.min(shutdown.get().copied().unwrap_or(deadline));
+        stream.set_write_timeout(Some(time_left(effective)?))?;
         match stream.write(line) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(written) => line = &line[written..],
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
-        if line.is_empty() && partial && shutdown_deadline.is_none() {
-            stream.set_write_timeout(Some(IO_TIMEOUT))?;
-        }
-        partial = true;
     }
     Ok(())
+}
+
+fn peer_closed(stream: &TcpStream) -> bool {
+    let mut fd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+        revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut fd, 1, 0) };
+    ready > 0 && fd.revents != 0
 }
 
 #[derive(Deserialize)]
@@ -134,7 +136,7 @@ struct Ready {
 pub(crate) fn deliver(
     config: EmancipeConfig,
     records: &EndpointQueue,
-    _diagnostics: bool,
+    #[cfg_attr(not(debug_assertions), expect(unused))] diagnostics: bool,
     shutdown: &OnceLock<Instant>,
 ) {
     let mut pending = records.receive();
@@ -152,8 +154,9 @@ pub(crate) fn deliver(
                     reconnecting = false;
                     backoff = MIN_BACKOFF;
                     #[cfg(debug_assertions)]
-                    if _diagnostics {
-                        eprintln!("emanciscoop diagnostics: endpoint=connected");
+                    if diagnostics {
+                        let _ =
+                            writeln!(io::stderr(), "emanciscoop diagnostics: endpoint=connected");
                     }
                 }
                 Err(_) => {
@@ -170,6 +173,11 @@ pub(crate) fn deliver(
             let Some(line) = pending.take().or_else(|| records.receive()) else {
                 return;
             };
+            if peer_closed(stream) {
+                connection = None;
+                pending = Some(line);
+                continue;
+            }
             if write_line(stream, &line, shutdown).is_ok() {
                 pending = records.receive();
                 continue;
@@ -181,8 +189,8 @@ pub(crate) fn deliver(
         }
 
         #[cfg(debug_assertions)]
-        if _diagnostics && Instant::now() >= next_diagnostic {
-            eprintln!("emanciscoop diagnostics: endpoint=retrying");
+        if diagnostics && Instant::now() >= next_diagnostic {
+            let _ = writeln!(io::stderr(), "emanciscoop diagnostics: endpoint=retrying");
             next_diagnostic = Instant::now() + DIAGNOSTIC_INTERVAL;
         }
         let retry_at = Instant::now() + backoff;

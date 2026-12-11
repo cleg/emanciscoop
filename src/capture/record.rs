@@ -1,23 +1,31 @@
 use std::io::{self, Write};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
-use super::{Direction, EndReason, Input, Observation, append_bounded};
+use super::{Direction, EndReason, Input, append_bounded};
 
 const MAX_RECORD_BYTES: usize = super::MAX_FRAME_BYTES + 16 * 1024;
 const REDACTED: &str = "[REDACTED]";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AgentSource {
+    Explicit,
+    Protocol,
+    Ancestor,
+}
 
 pub(super) struct Encoder {
     capture_id: String,
     server: String,
     server_id: Option<String>,
-    agent: Option<String>,
+    agent: Option<(String, AgentSource)>,
     include_payloads: bool,
 }
 
 pub(super) struct Encoded {
-    pub(super) set_agent: Option<Vec<u8>>,
+    pub(super) agent_detected: Option<Vec<u8>>,
     pub(super) record: Option<Vec<u8>>,
 }
 
@@ -26,7 +34,7 @@ impl Encoder {
         capture_id: String,
         server: String,
         server_id: Option<String>,
-        agent: Option<String>,
+        agent: Option<(String, AgentSource)>,
         include_payloads: bool,
     ) -> Self {
         Self {
@@ -38,109 +46,200 @@ impl Encoder {
         }
     }
 
-    pub(super) fn encode(&mut self, observation: Observation) -> Encoded {
-        let mut set_agent = None;
-        match observation.input {
-            Input::Started => Encoded {
-                set_agent: None,
-                record: self.record(observation.sequence, observation.timestamp_us, Event::CaptureStarted).line(),
-            },
-            Input::Ended(reason, exit_code, signal) => Encoded {
-                set_agent: None,
-                record: self
-                    .record(
-                        observation.sequence,
-                        observation.timestamp_us,
-                        Event::CaptureEnded {
-                            reason,
-                            exit_code,
-                            signal,
-                        },
-                    )
-                    .line(),
-            },
-            Input::Oversized(direction) => Encoded {
-                set_agent: None,
-                record: self
-                    .record(
-                        observation.sequence,
-                        observation.timestamp_us,
-                        Event::unparsed(direction, FrameError::FrameTooLarge),
-                    )
-                    .line(),
-            },
-            Input::Incomplete(direction) => Encoded {
-                set_agent: None,
-                record: self
-                    .record(
-                        observation.sequence,
-                        observation.timestamp_us,
-                        Event::unparsed(direction, FrameError::InvalidMessage),
-                    )
-                    .line(),
-            },
+    pub(super) fn encode(
+        &mut self,
+        sequence: &mut u64,
+        timestamp_us: u64,
+        input: Input,
+    ) -> Encoded {
+        match input {
+            Input::Started => self.single(*sequence, timestamp_us, Event::CaptureStarted),
+            Input::Ended(reason, exit_code, signal) => self.single(
+                *sequence,
+                timestamp_us,
+                Event::CaptureEnded {
+                    reason,
+                    exit_code,
+                    signal,
+                },
+            ),
+            Input::Oversized(direction) => self.single(
+                *sequence,
+                timestamp_us,
+                Event::unparsed(direction, FrameError::FrameTooLarge),
+            ),
+            Input::Incomplete(direction) => self.single(
+                *sequence,
+                timestamp_us,
+                Event::unparsed(direction, FrameError::InvalidMessage),
+            ),
             Input::Message(direction, bytes) => {
-                let invalid = || Event::unparsed(direction, FrameError::InvalidMessage);
-                let Ok(mut body) = serde_json::from_slice::<Value>(&bytes) else {
-                    return Encoded {
-                        set_agent: None,
-                        record: self.record(observation.sequence, observation.timestamp_us, invalid()).line(),
-                    };
-                };
-                let Some(message_type) = MessageType::classify(&body) else {
-                    return Encoded {
-                        set_agent: None,
-                        record: self.record(observation.sequence, observation.timestamp_us, invalid()).line(),
-                    };
-                };
-                if self.agent.is_none()
-                    && matches!(direction, Direction::ClientToServer)
-                    && body.get("method").and_then(Value::as_str) == Some("initialize")
-                    && let Some(detected) = body
-                        .pointer("/params/clientInfo/name")
-                        .and_then(Value::as_str)
-                        .and_then(crate::agent::normalize_client_name)
-                {
-                    set_agent = self.set_agent_line(&detected);
-                    self.agent = Some(detected);
-                }
-                let payload_bytes = bytes.len();
-                if self.include_payloads {
-                    redact(&mut body);
-                }
-                let mut message = Message::new(direction, message_type, &body, payload_bytes);
-                if self.include_payloads {
-                    message.payload = Some(&body);
-                    message.payload_status = PayloadStatus::Included;
-                }
-                let mut record = self.record(
-                    observation.sequence,
-                    observation.timestamp_us,
-                    Event::Message(message),
-                );
-                if let Some(line) = record.line() {
-                    return Encoded {
-                        set_agent,
-                        record: Some(line),
-                    };
-                }
-                if let Event::Message(message) = &mut record.event
-                    && message.payload.take().is_some()
-                {
-                    message.payload_status = PayloadStatus::TooLarge;
-                    if let Some(line) = record.line() {
-                        return Encoded {
-                            set_agent,
-                            record: Some(line),
-                        };
-                    }
-                }
-                record.event = Event::unparsed(direction, FrameError::FrameTooLarge);
-                Encoded {
-                    set_agent,
-                    record: record.line(),
-                }
+                self.encode_message(sequence, timestamp_us, direction, &bytes)
             }
+        }
+    }
+
+    fn single(&self, sequence: u64, timestamp_us: u64, event: Event<'_>) -> Encoded {
+        Encoded {
+            agent_detected: None,
+            record: self.record(sequence, timestamp_us, event).line(),
+        }
+    }
+
+    fn encode_message(
+        &mut self,
+        sequence: &mut u64,
+        timestamp_us: u64,
+        direction: Direction,
+        bytes: &[u8],
+    ) -> Encoded {
+        if self.include_payloads {
+            self.encode_with_payload(sequence, timestamp_us, direction, bytes)
+        } else {
+            self.encode_metadata_only(sequence, timestamp_us, direction, bytes)
+        }
+    }
+
+    fn encode_metadata_only(
+        &mut self,
+        sequence: &mut u64,
+        timestamp_us: u64,
+        direction: Direction,
+        bytes: &[u8],
+    ) -> Encoded {
+        let Some(parsed) = ParsedMetadata::parse(direction, bytes) else {
+            return self.single(
+                *sequence,
+                timestamp_us,
+                Event::unparsed(direction, FrameError::InvalidMessage),
+            );
+        };
+        let agent_detected = self.maybe_update_agent(sequence, timestamp_us, parsed.detected_agent);
+        let message = Message {
+            direction,
+            message_type: parsed.message_type,
+            rpc_id: parsed.rpc_id.as_ref(),
+            method: parsed.method.as_deref(),
+            tool_name: parsed.tool_name.as_deref(),
+            result_is_error: parsed.result_is_error,
+            payload_bytes: bytes.len(),
+            payload_status: PayloadStatus::Omitted,
+            payload: None,
+        };
+        self.serialize_message_with_fallback(
+            *sequence,
+            timestamp_us,
+            direction,
+            message,
+            agent_detected,
+        )
+    }
+
+    fn encode_with_payload(
+        &mut self,
+        sequence: &mut u64,
+        timestamp_us: u64,
+        direction: Direction,
+        bytes: &[u8],
+    ) -> Encoded {
+        let Ok(mut body) = serde_json::from_slice::<Value>(bytes) else {
+            return self.single(
+                *sequence,
+                timestamp_us,
+                Event::unparsed(direction, FrameError::InvalidMessage),
+            );
+        };
+        let Some(message_type) = MessageType::classify(&body) else {
+            return self.single(
+                *sequence,
+                timestamp_us,
+                Event::unparsed(direction, FrameError::InvalidMessage),
+            );
+        };
+        let detected = if matches!(direction, Direction::ClientToServer)
+            && body.get("method").and_then(Value::as_str) == Some("initialize")
+        {
+            body.pointer("/params/clientInfo/name")
+                .and_then(Value::as_str)
+                .and_then(crate::agent::normalize_client_name)
+        } else {
+            None
+        };
+        let agent_detected = self.maybe_update_agent(sequence, timestamp_us, detected);
+        redact(&mut body);
+        let mut message = Message::from_value(direction, message_type, &body, bytes.len());
+        message.payload = Some(&body);
+        message.payload_status = PayloadStatus::Included;
+        self.serialize_message_with_fallback(
+            *sequence,
+            timestamp_us,
+            direction,
+            message,
+            agent_detected,
+        )
+    }
+
+    fn maybe_update_agent(
+        &mut self,
+        sequence: &mut u64,
+        timestamp_us: u64,
+        detected: Option<String>,
+    ) -> Option<Vec<u8>> {
+        let detected = detected?;
+        if let Some((_, AgentSource::Explicit)) = self.agent {
+            return None;
+        }
+        let changed = self
+            .agent
+            .as_ref()
+            .is_none_or(|(current, _)| current != &detected);
+        self.agent = Some((detected.clone(), AgentSource::Protocol));
+        if !changed {
+            return None;
+        }
+        let line = self
+            .record(
+                *sequence,
+                timestamp_us,
+                Event::AgentDetected { agent: &detected },
+            )
+            .line();
+        if line.is_some() {
+            *sequence += 1;
+        }
+        line
+    }
+
+    fn serialize_message_with_fallback(
+        &self,
+        sequence: u64,
+        timestamp_us: u64,
+        direction: Direction,
+        message: Message<'_>,
+        agent_detected: Option<Vec<u8>>,
+    ) -> Encoded {
+        let mut record = self.record(sequence, timestamp_us, Event::Message(message));
+        if let Some(line) = record.line() {
+            return Encoded {
+                agent_detected,
+                record: Some(line),
+            };
+        }
+        if let Event::Message(message) = &mut record.event
+            && message.payload.take().is_some()
+        {
+            message.payload_status = PayloadStatus::TooLarge;
+            if let Some(line) = record.line() {
+                return Encoded {
+                    agent_detected,
+                    record: Some(line),
+                };
+            }
+        }
+        record.event = Event::unparsed(direction, FrameError::FrameTooLarge);
+        Encoded {
+            agent_detected,
+            record: record.line(),
         }
     }
 
@@ -153,33 +252,153 @@ impl Encoder {
             transport: "stdio",
             server: &self.server,
             server_id: self.server_id.as_deref(),
-            agent: self.agent.as_deref(),
+            agent: self.agent.as_ref().map(|(label, _)| label.as_str()),
             event,
         }
     }
-
-    fn set_agent_line(&self, agent: &str) -> Option<Vec<u8>> {
-        let message = SetAgent {
-            kind: "set_agent",
-            version: 1,
-            capture_id: &self.capture_id,
-            agent,
-        };
-        let mut line = LimitedLine(Vec::with_capacity(128));
-        serde_json::to_writer(&mut line, &message).ok()?;
-        let LimitedLine(mut bytes) = line;
-        append_bounded(&mut bytes, b"\n", MAX_RECORD_BYTES + 1);
-        Some(bytes)
-    }
 }
 
-#[derive(Serialize)]
-struct SetAgent<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    version: u8,
-    capture_id: &'a str,
-    agent: &'a str,
+#[derive(Deserialize)]
+struct RawRpc<'a> {
+    #[serde(borrow)]
+    jsonrpc: Option<&'a RawValue>,
+    #[serde(borrow)]
+    id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    method: Option<&'a RawValue>,
+    #[serde(borrow)]
+    params: Option<&'a RawValue>,
+    #[serde(borrow)]
+    result: Option<&'a RawValue>,
+    #[serde(borrow)]
+    error: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct ToolCallParams {
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct InitializeParams {
+    #[serde(rename = "clientInfo")]
+    client_info: Option<ClientInfo>,
+}
+
+#[derive(Deserialize)]
+struct ClientInfo {
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ResultMeta {
+    #[serde(rename = "isError")]
+    is_error: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ErrorMeta {
+    code: Option<Value>,
+    message: Option<String>,
+}
+
+struct ParsedMetadata {
+    message_type: MessageType,
+    rpc_id: Option<Value>,
+    method: Option<String>,
+    tool_name: Option<String>,
+    result_is_error: Option<bool>,
+    detected_agent: Option<String>,
+}
+
+impl ParsedMetadata {
+    fn parse(direction: Direction, bytes: &[u8]) -> Option<Self> {
+        let raw: RawRpc<'_> = serde_json::from_slice(bytes).ok()?;
+        let version: String = serde_json::from_str(raw.jsonrpc?.get()).ok()?;
+        if version != "2.0" {
+            return None;
+        }
+
+        let rpc_id = match raw.id {
+            Some(id_raw) => {
+                let id: Value = serde_json::from_str(id_raw.get()).ok()?;
+                if !(id.is_string() || id.is_i64() || id.is_u64() || id.is_null()) {
+                    return None;
+                }
+                Some(id)
+            }
+            None => None,
+        };
+
+        let method = match raw.method {
+            Some(method_raw) => Some(serde_json::from_str::<String>(method_raw.get()).ok()?),
+            None => None,
+        };
+
+        if method.is_some()
+            && raw.params.is_some_and(|params| {
+                !matches!(
+                    params.get().as_bytes().first().copied(),
+                    Some(b'{' | b'[' | b'n')
+                )
+            })
+        {
+            return None;
+        }
+
+        let message_type = match (&method, &rpc_id, raw.result, raw.error) {
+            (Some(_), Some(_), None, None) => MessageType::Request,
+            (Some(_), None, None, None) => MessageType::Notification,
+            (None, Some(_), Some(_), None) => MessageType::Response,
+            (None, Some(_), None, Some(error_raw)) => {
+                let err: ErrorMeta = serde_json::from_str(error_raw.get()).ok()?;
+                let valid_code = err
+                    .code
+                    .as_ref()
+                    .is_some_and(|code| code.is_i64() || code.is_u64());
+                if valid_code && err.message.is_some() {
+                    MessageType::ErrorResponse
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+
+        let tool_name = if method.as_deref() == Some("tools/call") && rpc_id.is_some() {
+            raw.params
+                .and_then(|p| serde_json::from_str::<ToolCallParams>(p.get()).ok())
+                .and_then(|p| p.name)
+        } else {
+            None
+        };
+
+        let detected_agent = if matches!(direction, Direction::ClientToServer)
+            && method.as_deref() == Some("initialize")
+        {
+            raw.params
+                .and_then(|p| serde_json::from_str::<InitializeParams>(p.get()).ok())
+                .and_then(|p| p.client_info)
+                .and_then(|c| c.name)
+                .and_then(|name| crate::agent::normalize_client_name(&name))
+        } else {
+            None
+        };
+
+        let result_is_error = raw
+            .result
+            .and_then(|r| serde_json::from_str::<ResultMeta>(r.get()).ok())
+            .and_then(|r| r.is_error);
+
+        Some(Self {
+            message_type,
+            rpc_id,
+            method,
+            tool_name,
+            result_is_error,
+            detected_agent,
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -227,6 +446,9 @@ impl Write for LimitedLine {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Event<'a> {
     CaptureStarted,
+    AgentDetected {
+        agent: &'a str,
+    },
     CaptureEnded {
         reason: EndReason,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -330,11 +552,15 @@ impl MessageType {
 }
 
 impl<'a> Message<'a> {
-    fn new(direction: Direction, message_type: MessageType, body: &'a Value, payload_bytes: usize) -> Self {
+    fn from_value(
+        direction: Direction,
+        message_type: MessageType,
+        body: &'a Value,
+        payload_bytes: usize,
+    ) -> Self {
         let rpc_id = body.get("id");
-        let method = body.get("method");
+        let method = body.get("method").and_then(Value::as_str);
         let result = body.get("result");
-        let method = method.and_then(Value::as_str);
         let tool_name = if method == Some("tools/call") && rpc_id.is_some() {
             body.pointer("/params/name").and_then(Value::as_str)
         } else {
@@ -361,8 +587,13 @@ impl<'a> Message<'a> {
 fn redact(value: &mut Value) {
     match value {
         Value::Object(object) => {
+            let redact_named_value = object
+                .get("name")
+                .or_else(|| object.get("key"))
+                .and_then(Value::as_str)
+                .is_some_and(secret_field);
             for (key, value) in object.iter_mut() {
-                if secret_field(key) {
+                if secret_field(key) || (redact_named_value && key == "value") {
                     *value = Value::String(REDACTED.to_owned());
                 } else {
                     redact(value);
@@ -398,10 +629,14 @@ fn secret_field(key: &str) -> bool {
             b"authorization"
                 | b"proxyauthorization"
                 | b"cookie"
+                | b"cookies"
                 | b"setcookie"
                 | b"token"
                 | b"idtoken"
                 | b"githubtoken"
+                | b"pwd"
+                | b"credentials"
+                | b"sessionid"
         )
     {
         return true;
@@ -409,11 +644,14 @@ fn secret_field(key: &str) -> bool {
     const SECRET_SUFFIXES: &[&[u8]] = &[
         b"apikey",
         b"password",
+        b"passwd",
         b"secret",
         b"secretkey",
         b"secretaccesskey",
         b"privatekey",
         b"passphrase",
+        b"credentials",
+        b"sessionid",
         b"apitoken",
         b"authtoken",
         b"accesstoken",
@@ -438,12 +676,13 @@ mod tests {
             None,
             include_payloads,
         );
+        let mut seq = 1;
         let line = encoder
-            .encode(Observation {
-                sequence: 1,
-                timestamp_us: 42,
-                input: Input::Message(Direction::ClientToServer, json.to_vec()),
-            })
+            .encode(
+                &mut seq,
+                42,
+                Input::Message(Direction::ClientToServer, json.to_vec()),
+            )
             .record
             .expect("encoded record");
         assert!(line.ends_with(b"\n"));
@@ -497,12 +736,13 @@ mod tests {
     fn redacts_exact_secret_keys_nested() {
         let record = encode_message(
             true,
-            br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fetch","arguments":{"X-Api-Key":"k1","nested":[{"Secret_Access_Key":"k2"}],"page_token":"keep"}}}"#,
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fetch","arguments":{"X-Api-Key":"k1","nested":[{"Secret_Access_Key":"k2"}],"headers":[{"name":"Authorization","value":"Bearer xyz"}],"page_token":"keep"}}}"#,
         );
         assert_eq!(record["event"]["payload_status"], "included");
         let args = &record["event"]["payload"]["params"]["arguments"];
         assert_eq!(args["X-Api-Key"], REDACTED);
         assert_eq!(args["nested"][0]["Secret_Access_Key"], REDACTED);
+        assert_eq!(args["headers"][0]["value"], REDACTED);
         assert_eq!(args["page_token"], "keep");
     }
 

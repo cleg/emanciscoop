@@ -1,6 +1,8 @@
 mod record;
 
 use std::collections::VecDeque;
+#[cfg(debug_assertions)]
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
@@ -9,8 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use uuid::Uuid;
 
+use crate::agent;
 use crate::endpoint::{self, EmancipeConfig};
-use record::Encoder;
+use record::{AgentSource, Encoder};
 
 pub const DEFAULT_FRAME_BYTES: usize = 256 * 1024;
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -96,20 +99,22 @@ impl<T> Recent<T> {
 }
 
 struct ByteReservation {
-    used: Arc<AtomicUsize>,
+    metrics: Arc<IngressMetrics>,
     size: usize,
 }
 
 impl ByteReservation {
-    fn reserve(used: &Arc<AtomicUsize>, size: usize) -> Option<Self> {
-        used.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-            current
-                .checked_add(size)
-                .filter(|&next| next <= QUEUE_BYTE_BUDGET)
-        })
-        .ok()?;
+    fn reserve(metrics: &Arc<IngressMetrics>, size: usize) -> Option<Self> {
+        metrics
+            .queued_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current
+                    .checked_add(size)
+                    .filter(|&next| next <= QUEUE_BYTE_BUDGET)
+            })
+            .ok()?;
         Some(Self {
-            used: Arc::clone(used),
+            metrics: Arc::clone(metrics),
             size,
         })
     }
@@ -117,20 +122,17 @@ impl ByteReservation {
 
 impl Drop for ByteReservation {
     fn drop(&mut self) {
-        self.used.fetch_sub(self.size, Ordering::Relaxed);
+        self.metrics
+            .queued_bytes
+            .fetch_sub(self.size, Ordering::Relaxed);
     }
 }
 
 struct QueuedInput {
     timestamp_us: u64,
+    dropped_before: usize,
     input: Input,
     _reservation: Option<ByteReservation>,
-}
-
-struct Observation {
-    sequence: u64,
-    timestamp_us: u64,
-    input: Input,
 }
 
 #[cfg(test)]
@@ -158,7 +160,7 @@ pub struct Observer {
 }
 
 struct IngressMetrics {
-    queued_bytes: Arc<AtomicUsize>,
+    queued_bytes: AtomicUsize,
     unreported_drops: AtomicUsize,
     #[cfg(debug_assertions)]
     total_drops: AtomicUsize,
@@ -167,7 +169,7 @@ struct IngressMetrics {
 impl IngressMetrics {
     fn new() -> Self {
         Self {
-            queued_bytes: Arc::new(AtomicUsize::new(0)),
+            queued_bytes: AtomicUsize::new(0),
             unreported_drops: AtomicUsize::new(0),
             #[cfg(debug_assertions)]
             total_drops: AtomicUsize::new(0),
@@ -176,6 +178,13 @@ impl IngressMetrics {
 
     fn record_drop(&self) {
         self.unreported_drops.fetch_add(1, Ordering::Relaxed);
+        #[cfg(debug_assertions)]
+        self.total_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn restore_and_record_drop(&self, restored: usize) {
+        self.unreported_drops
+            .fetch_add(restored + 1, Ordering::Relaxed);
         #[cfg(debug_assertions)]
         self.total_drops.fetch_add(1, Ordering::Relaxed);
     }
@@ -196,7 +205,7 @@ impl Observer {
             _ => 0,
         };
         let reservation = if size > 0 {
-            match ByteReservation::reserve(&self.metrics.queued_bytes, size) {
+            match ByteReservation::reserve(&self.metrics, size) {
                 Some(reservation) => Some(reservation),
                 None => {
                     self.metrics.record_drop();
@@ -206,17 +215,30 @@ impl Observer {
         } else {
             None
         };
+        let dropped_before = self.metrics.unreported_drops.swap(0, Ordering::Relaxed);
         if self
             .sender
             .try_send(QueuedInput {
                 timestamp_us,
+                dropped_before,
                 input,
                 _reservation: reservation,
             })
             .is_err()
         {
-            self.metrics.record_drop();
+            self.metrics.restore_and_record_drop(dropped_before);
         }
+    }
+
+    fn send_blocking(&self, input: Input) {
+        let timestamp_us = observation_time();
+        let dropped_before = self.metrics.unreported_drops.swap(0, Ordering::Relaxed);
+        let _ = self.sender.send(QueuedInput {
+            timestamp_us,
+            dropped_before,
+            input,
+            _reservation: None,
+        });
     }
 }
 
@@ -289,7 +311,6 @@ impl EndpointQueue {
 
 pub struct Capture {
     observer: Observer,
-    ending: Arc<Mutex<Option<(Input, u64)>>>,
     delivered: Receiver<()>,
     shutdown: Arc<OnceLock<Instant>>,
     endpoint_thread: thread::Thread,
@@ -300,7 +321,7 @@ impl Capture {
     pub fn start(
         server: String,
         server_id: Option<String>,
-        agent: Option<String>,
+        explicit_agent: Option<String>,
         include_payloads: bool,
         max_frame_bytes: usize,
         endpoint: EmancipeConfig,
@@ -314,15 +335,7 @@ impl Capture {
             metrics: Arc::clone(&metrics),
         };
         observer.send(Input::Started);
-        let ending = Arc::new(Mutex::new(None));
-        let capture_ending = Arc::clone(&ending);
-        let mut encoder = Encoder::new(
-            Uuid::new_v4().to_string(),
-            server,
-            server_id,
-            agent,
-            include_payloads,
-        );
+        let capture_id = Uuid::new_v4().to_string();
         let records = Arc::new(EndpointQueue::new());
         let endpoint_records = Arc::clone(&records);
 
@@ -340,21 +353,28 @@ impl Capture {
         thread::Builder::new()
             .name("scoop-capture".into())
             .spawn(move || {
+                let initial_agent = match explicit_agent {
+                    Some(label) => Some((label, AgentSource::Explicit)),
+                    None => {
+                        agent::detect_from_ancestors().map(|label| (label, AgentSource::Ancestor))
+                    }
+                };
+                let mut encoder = Encoder::new(
+                    capture_id,
+                    server,
+                    server_id,
+                    initial_agent,
+                    include_payloads,
+                );
                 let mut sequence = 0_u64;
                 #[cfg(debug_assertions)]
                 let mut next_diagnostic = Instant::now() + DIAGNOSTIC_INTERVAL;
 
                 for queued in observations {
-                    let skipped = metrics.unreported_drops.swap(0, Ordering::Relaxed);
-                    sequence += 1 + skipped as u64;
-                    let observation = Observation {
-                        sequence,
-                        timestamp_us: queued.timestamp_us,
-                        input: queued.input,
-                    };
-                    let encoded = encoder.encode(observation);
-                    if let Some(control) = encoded.set_agent {
-                        records.push(control);
+                    sequence += 1 + queued.dropped_before as u64;
+                    let encoded = encoder.encode(&mut sequence, queued.timestamp_us, queued.input);
+                    if let Some(detected) = encoded.agent_detected {
+                        records.push(detected);
                     }
                     if let Some(line) = encoded.record {
                         records.push(line);
@@ -367,28 +387,6 @@ impl Capture {
                         next_diagnostic = Instant::now() + DIAGNOSTIC_INTERVAL;
                     }
                 }
-                if let Some((input, timestamp_us)) = capture_ending
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take()
-                {
-                    let skipped = metrics.unreported_drops.swap(0, Ordering::Relaxed);
-                    sequence += 1 + skipped as u64;
-                    let observation = Observation {
-                        sequence,
-                        timestamp_us,
-                        input,
-                    };
-                    let encoded = encoder.encode(observation);
-                    if let Some(control) = encoded.set_agent {
-                        records.push(control);
-                    }
-                    if let Some(line) = encoded.record {
-                        records.push(line);
-                    } else {
-                        records.discard_in_flight();
-                    }
-                }
                 records.close();
                 #[cfg(debug_assertions)]
                 if diagnostics {
@@ -399,7 +397,6 @@ impl Capture {
 
         Self {
             observer,
-            ending,
             delivered,
             shutdown,
             endpoint_thread,
@@ -419,8 +416,8 @@ impl Capture {
         let deadline = Instant::now() + SHUTDOWN_BUDGET;
         let _ = self.shutdown.set(deadline);
         self.endpoint_thread.unpark();
-        *self.ending.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some((Input::Ended(reason, exit_code, signal), observation_time()));
+        self.observer
+            .send_blocking(Input::Ended(reason, exit_code, signal));
         drop(self.observer);
         let _ = self
             .delivered
@@ -439,7 +436,10 @@ fn report_diagnostics(metrics: &IngressMetrics, records: &EndpointQueue) {
         .0
         .bytes;
     let endpoint_drops = records.dropped.load(Ordering::Relaxed);
-    eprintln!(
-        "emanciscoop diagnostics: observation_bytes={observation_bytes} observation_drops={observation_drops} endpoint_bytes={endpoint_bytes} endpoint_drops={endpoint_drops}"
+    let _ = writeln!(
+        io::stderr(),
+        "emanciscoop diagnostics: observation_bytes={observation_bytes} \
+         observation_drops={observation_drops} endpoint_bytes={endpoint_bytes} \
+         endpoint_drops={endpoint_drops}"
     );
 }
