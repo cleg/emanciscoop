@@ -42,7 +42,6 @@ fn main() -> ExitCode {
             config.server,
             config.server_id,
             config.agent,
-            config.include_payloads,
             config.max_frame_bytes,
             endpoint,
             diagnostics,

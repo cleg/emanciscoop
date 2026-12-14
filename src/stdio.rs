@@ -1,4 +1,6 @@
 mod framing;
+#[cfg(target_os = "macos")]
+mod pipe_space;
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -27,11 +29,18 @@ struct ProxyOutcome {
     reason: EndReason,
     failure_code: u8,
     termination_signal: Option<libc::c_int>,
+    stdout_drain_incomplete: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyOutcome {
+    Eof,
+    Cancelled,
 }
 
 enum PipeResult {
-    ClientInput(io::Result<()>),
-    ServerOutput(io::Result<()>),
+    ClientInput(io::Result<CopyOutcome>),
+    ServerOutput(io::Result<CopyOutcome>),
 }
 
 pub fn run(command: Vec<OsString>, capture: Option<Capture>) -> ExitCode {
@@ -40,7 +49,12 @@ pub fn run(command: Vec<OsString>, capture: Option<Capture>) -> ExitCode {
     let child_signal = outcome.status.and_then(|status| status.signal());
 
     if let Some(capture) = capture {
-        capture.finish(outcome.reason, exit_code, child_signal);
+        capture.finish(
+            outcome.reason,
+            exit_code,
+            child_signal,
+            outcome.stdout_drain_incomplete,
+        );
     }
     if let Some(signal) = outcome.termination_signal.or(child_signal) {
         if matches!(
@@ -64,6 +78,7 @@ fn proxy(command: &[OsString], capture: Option<&Capture>) -> ProxyOutcome {
                 reason: EndReason::IoError,
                 failure_code: 1,
                 termination_signal: None,
+                stdout_drain_incomplete: true,
             }
         }
     }
@@ -95,6 +110,7 @@ fn forward(command: &[OsString], capture: Option<&Capture>) -> io::Result<ProxyO
                     126
                 },
                 termination_signal: None,
+                stdout_drain_incomplete: false,
             });
         }
     };
@@ -147,7 +163,7 @@ fn forward_pipes(
                     let mut result = copy(
                         &mut client_in,
                         &mut server_in,
-                        None,
+                        Output::Nonblocking,
                         &mut request_frames,
                         &input_stop,
                     );
@@ -155,7 +171,7 @@ fn forward_pipes(
                         .as_ref()
                         .is_err_and(|error| error.kind() == io::ErrorKind::BrokenPipe)
                     {
-                        result = Ok(());
+                        result = Ok(CopyOutcome::Eof);
                     }
                     drop(server_in);
                     request_frames.into_iter().for_each(Framer::finish);
@@ -166,10 +182,11 @@ fn forward_pipes(
         let output = thread::Builder::new()
             .name("scoop-stdout".into())
             .spawn_scoped(scope, move || {
+                let output = Output::client(client_out.as_fd(), &output_stop);
                 let result = copy(
                     &mut server_out,
                     &mut client_out,
-                    Some(libc::PIPE_BUF),
+                    output,
                     &mut response_frames,
                     &output_stop,
                 );
@@ -261,6 +278,7 @@ fn supervise(
     let mut status = None;
     let mut input_done = false;
     let mut output_done = false;
+    let mut output_drained = false;
     let mut reason = EndReason::ChildExited;
     let mut deadline = None;
     let mut interrupted_signal = None;
@@ -303,6 +321,7 @@ fn supervise(
                 }
                 PipeResult::ServerOutput(result) => {
                     output_done = true;
+                    output_drained = matches!(result, Ok(CopyOutcome::Eof));
                     ("server output", result)
                 }
             };
@@ -345,20 +364,48 @@ fn supervise(
         reason,
         failure_code: 1,
         termination_signal,
+        stdout_drain_incomplete: !output_drained,
     })
+}
+
+enum Output {
+    Nonblocking,
+    Poll,
+    #[cfg(target_os = "macos")]
+    Pipe(std::os::fd::OwnedFd),
+}
+
+impl Output {
+    fn client(_fd: BorrowedFd<'_>, _stop: &UnixStream) -> Self {
+        #[cfg(target_os = "macos")]
+        if let Some(queue) = pipe_space::watch(_fd, _stop) {
+            return Self::Pipe(queue);
+        }
+        Self::Poll
+    }
+
+    fn writable(&self, fd: BorrowedFd<'_>, stop: &UnixStream) -> io::Result<usize> {
+        match self {
+            Self::Nonblocking => Ok(BUFFER_BYTES),
+            Self::Poll if wait_ready(fd, libc::POLLOUT, stop)? => Ok(libc::PIPE_BUF),
+            Self::Poll => Ok(0),
+            #[cfg(target_os = "macos")]
+            Self::Pipe(queue) => pipe_space::wait(queue),
+        }
+    }
 }
 
 fn copy(
     source: &mut (impl AsFd + Read),
     destination: &mut (impl AsFd + Write),
-    blocking_write_chunk: Option<usize>,
+    output: Output,
     frames: &mut Option<Framer>,
     stop: &UnixStream,
-) -> io::Result<()> {
+) -> io::Result<CopyOutcome> {
     let mut buffer = [0; BUFFER_BYTES];
     while wait_ready(source.as_fd(), libc::POLLIN, stop)? {
         let count = match source.read(&mut buffer) {
-            Ok(0) => break,
+            Ok(0) => return Ok(CopyOutcome::Eof),
             Ok(count) => count,
             Err(error) if retryable(&error) => continue,
             Err(error) => return Err(error),
@@ -369,28 +416,25 @@ fn copy(
             frames.push(bytes);
         }
         while !bytes.is_empty() {
-            let chunk = if let Some(limit) = blocking_write_chunk {
-                if !wait_ready(destination.as_fd(), libc::POLLOUT, stop)? {
-                    return Ok(());
-                }
-                &bytes[..bytes.len().min(limit)]
-            } else {
-                bytes
-            };
+            let limit = output.writable(destination.as_fd(), stop)?;
+            if limit == 0 {
+                return Ok(CopyOutcome::Cancelled);
+            }
+            let chunk = &bytes[..bytes.len().min(limit)];
             match destination.write(chunk) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(written) => bytes = &bytes[written..],
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     if !wait_ready(destination.as_fd(), libc::POLLOUT, stop)? {
-                        return Ok(());
+                        return Ok(CopyOutcome::Cancelled);
                     }
                 }
                 Err(error) => return Err(error),
             }
         }
     }
-    Ok(())
+    Ok(CopyOutcome::Cancelled)
 }
 
 fn retryable(error: &io::Error) -> bool {

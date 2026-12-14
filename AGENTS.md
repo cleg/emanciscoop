@@ -12,9 +12,10 @@ CLI configuration, and capture record contract.
 - Treat capture work as best effort. Bound frame inspection and endpoint
   queues by size. Keep serialization, retries, and destination I/O off the
   forwarding path. Keep dependencies small and reuse buffers where practical.
-- Reserve stdout for the server's MCP traffic. Keep authentication material and
-  raw diagnostic payloads out of Scoop's own diagnostics. Redact captured data
-  before dispatching it to an endpoint.
+- Reserve stdout for the server's MCP traffic. Keep authentication material,
+  child environment values, and raw diagnostic payloads out of Scoop's own
+  diagnostics. Scoop v2 delivers raw, unmasked MCP frame bodies byte for byte
+  within the configured inspection limit.
 - Update the README alongside changes to flags, environment variables, or the
   capture contract. Keep `Cargo.lock` under version control.
 

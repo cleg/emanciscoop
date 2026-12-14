@@ -5,7 +5,7 @@ use crate::capture::{DEFAULT_FRAME_BYTES, MAX_FRAME_BYTES};
 macro_rules! usage {
     ($extra:literal) => {
         concat!(
-            "Usage: emanciscoop stdio --server <name> [--server-id <id>] [--agent <label>] --endpoint emancipe [--include-payloads] [--max-frame-bytes <bytes>]",
+            "Usage: emanciscoop stdio --server <name> [--server-id <id>] [--agent <label>] --endpoint emancipe [--max-frame-bytes <bytes>]",
             $extra,
             " -- <command> [args...]"
         )
@@ -35,7 +35,6 @@ pub struct Config {
     pub server: String,
     pub server_id: Option<String>,
     pub agent: Option<String>,
-    pub include_payloads: bool,
     pub max_frame_bytes: usize,
     pub diagnostics: bool,
     pub command: Vec<OsString>,
@@ -72,7 +71,6 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, &'stati
     let mut server_id = None;
     let mut agent = None;
     let mut endpoint = false;
-    let mut include_payloads = false;
     let mut max_frame_bytes = None;
     let mut diagnostics = false;
     loop {
@@ -116,8 +114,6 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, &'stati
             Some("--max-frame-bytes") => return Err("duplicate --max-frame-bytes flag"),
             Some("--diagnostics") if !diagnostics => diagnostics = true,
             Some("--diagnostics") => return Err("duplicate --diagnostics flag"),
-            Some("--include-payloads") if !include_payloads => include_payloads = true,
-            Some("--include-payloads") => return Err("duplicate --include-payloads flag"),
             _ => return Err("expected transport options followed by -- and the server command"),
         }
     }
@@ -135,7 +131,6 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, &'stati
         server,
         server_id,
         agent,
-        include_payloads,
         max_frame_bytes: max_frame_bytes.unwrap_or(DEFAULT_FRAME_BYTES),
         diagnostics,
         command,
@@ -173,11 +168,25 @@ mod tests {
 
         assert_eq!(config.server, "fixture");
         assert_eq!(config.server_id.as_deref(), Some("srv-1"));
-        assert!(!config.include_payloads);
         assert_eq!(
             config.command,
             os(&["/usr/bin/env", "--server", "child-arg", "--", "tail"])
         );
+    }
+
+    #[test]
+    fn rejects_removed_include_payloads_flag() {
+        let result = parse(os(&[
+            "stdio",
+            "--server",
+            "fixture",
+            "--endpoint",
+            "emancipe",
+            "--include-payloads",
+            "--",
+            "cmd",
+        ]));
+        assert!(result.is_err());
     }
 
     #[test]
