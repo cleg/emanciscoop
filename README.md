@@ -19,7 +19,7 @@ original boundary. Its endpoint address and token come from the environment.
 There is no separate configuration file in v1.
 
 ```text
-emanciscoop stdio --server fixture --server-id 73fa314e-148b-4e5a-a158-3db8a003de70 --agent "Codex · Work" --endpoint emancipe -- /absolute/path/to/pipx run --quiet /absolute/path/to/Emancipe/Fixtures/stdio_server.py
+emanciscoop stdio --server fixture --server-id 73fa314e-148b-4e5a-a158-3db8a003de70 --agent "Codex · Work" --endpoint emancipe -- /absolute/path/to/pipx run --quiet /absolute/path/to/Emancipe/Fixtures/fixture_server.py
 ```
 
 | Setting | Purpose |
@@ -49,7 +49,7 @@ once the endpoint variables are in the environment in which it launches Scoop.
         "--agent", "Codex · Work",
         "--endpoint", "emancipe",
         "--", "/absolute/path/to/pipx", "run", "--quiet",
-        "/absolute/path/to/Emancipe/Fixtures/stdio_server.py"
+        "/absolute/path/to/Emancipe/Fixtures/fixture_server.py"
       ]
     }
   }
